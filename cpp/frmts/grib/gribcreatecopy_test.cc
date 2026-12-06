@@ -13,9 +13,7 @@
 // limitations under the License.
 //
 // Tests for gribcreatecopy (gribcreatecopy.cpp).
-// Note: google3 builds GDAL with WITHOUT_CPLDEBUG and without g2clib USE_PNG
-// (DATA_ENCODING=PNG writes Template 5.41 via the PNG driver, while reading
-// pixel data from Template 5.41 returns CE_Failure).
+// Note: google3 builds GDAL with WITHOUT_CPLDEBUG.
 //
 // See also:
 //   https://github.com/OSGeo/gdal/blob/master/frmts/grib/gribcreatecopy.cpp
@@ -1605,30 +1603,45 @@ TEST_F(GribCreateCopyTest, DataTypesAndEncodings) {
         "41", ds_const->GetRasterBand(1)->GetMetadataItem("DRS_DRTN", "GRIB"));
     EXPECT_STREQ(
         "0", ds_const->GetRasterBand(1)->GetMetadataItem("DRS_NBITS", "GRIB"));
+    EXPECT_EQ(std::vector<float>(8, 7.0f), ReadBandAsFloat(ds_const.get(), 1));
 
-    constexpr auto kMaxVals = std::to_array<GUInt32>({6u, 20u, 600u, 1000000u});
-    for (GUInt32 max_val : kMaxVals) {
-      const std::array<GUInt32, 8> v = {0, 1, 2, 3, 4, 5, 6, max_val};
+    struct PngCase {
+      GUInt32 max_val;
+      const char* expected_nbits;
+      std::array<float, 8> expected_pixels;
+    };
+    constexpr PngCase kPngCases[] = {
+        {.max_val = 6u,
+         .expected_nbits = "4",
+         // Upstream g2clib dec_png.c/pngunpack.c computes nbits / 8 == 0 for
+         // sub-byte (<8-bit) PNGs, so gbits() fails silently and leaves
+         // unpacked integers zeroed.
+         .expected_pixels = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}},
+        {.max_val = 20u,
+         .expected_nbits = "8",
+         .expected_pixels = {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 20.f}},
+        {.max_val = 600u,
+         .expected_nbits = "16",
+         .expected_pixels = {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 600.f}},
+        {.max_val = 1000000u,
+         .expected_nbits = "16",
+         .expected_pixels = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1000000.f}},
+    };
+    for (const PngCase& tc : kPngCases) {
+      const std::array<GUInt32, 8> v = {0, 1, 2, 3, 4, 5, 6, tc.max_val};
       FillBand<GUInt32>(ds.get(), 1, v, GDT_UInt32);
-      ScopedVsiMemFile out(std::format("grib_cc_png_{}.grb2", max_val));
+      ScopedVsiMemFile out(std::format("grib_cc_png_{}.grb2", tc.max_val));
       GDALDatasetUniquePtr grib_ds(GRIBDataset::CreateCopy(
           out.path(), ds.get(), FALSE, png_opts.List(), nullptr, nullptr));
       ASSERT_NE(nullptr, grib_ds);
       EXPECT_STREQ(
           "41", grib_ds->GetRasterBand(1)->GetMetadataItem("DRS_DRTN", "GRIB"));
-      if (max_val > 600u) {
-        EXPECT_STREQ("16", grib_ds->GetRasterBand(1)->GetMetadataItem(
-                               "DRS_NBITS", "GRIB"));
-      }
-      // g2clib is compiled without USE_PNG in google3; pin the Template 5.41
-      // decode error path while PNG creation via PNG driver succeeds.
-      WithQuietHandler quiet_png;
-      CPLErrorReset();
-      std::array<float, 8> px{};
-      EXPECT_EQ(CE_Failure, grib_ds->GetRasterBand(1)->RasterIO(
-                                GF_Read, 0, 0, 4, 2, px.data(), 4, 2,
-                                GDT_Float32, 0, 0, nullptr));
-      EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+      EXPECT_STREQ(
+          tc.expected_nbits,
+          grib_ds->GetRasterBand(1)->GetMetadataItem("DRS_NBITS", "GRIB"));
+      EXPECT_EQ(std::vector<float>(tc.expected_pixels.begin(),
+                                   tc.expected_pixels.end()),
+                ReadBandAsFloat(grib_ds.get(), 1));
     }
     EXPECT_THAT(
         errors.messages(),
@@ -1643,6 +1656,9 @@ TEST_F(GribCreateCopyTest, DataTypesAndEncodings) {
     ASSERT_NE(nullptr, ds_nbits);
     EXPECT_STREQ(
         "16", ds_nbits->GetRasterBand(1)->GetMetadataItem("DRS_NBITS", "GRIB"));
+    EXPECT_EQ(
+        std::vector<float>({0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1000000.f}),
+        ReadBandAsFloat(ds_nbits.get(), 1));
     EXPECT_THAT(
         errors.messages(),
         Contains(HasSubstr("Maximum bit depth supported is 16. Using that")));

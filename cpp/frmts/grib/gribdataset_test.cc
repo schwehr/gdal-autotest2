@@ -13,8 +13,7 @@
 // limitations under the License.
 //
 // Tests GRIB raster driver (gribdataset.cpp).
-// Note: google3 builds GDAL with WITHOUT_CPLDEBUG and without g2clib USE_PNG
-// (Template 5.41 metadata loads, while decoding pixel data returns an error).
+// Note: google3 builds GDAL with WITHOUT_CPLDEBUG.
 //
 // See also:
 //   https://github.com/OSGeo/gdal/blob/master/frmts/grib/gribdataset.cpp
