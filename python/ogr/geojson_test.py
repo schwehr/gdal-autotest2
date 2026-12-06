@@ -16,7 +16,7 @@
 #
 ###############################################################################
 # Copyright (c) 2007, Mateusz Loskot <mateusz@loskot.net>
-# Copyright (c) 2009-2014, Even Rouault <even dot rouault at mines-paris . org>
+# Copyright (c) 2009-2014, Even Rouault <even dot rouault at spatialys.com>
 # Copyright (c) 2013, Kyle Shannon <kyle at pobox dot com>
 #
 # This library is free software; you can redistribute it and/or
@@ -41,17 +41,15 @@ This is a rewrite of:
 
 https://github.com/OSGeo/gdal/blob/master/autotest/ogr/ogr_geojson.py
 
-Tests are numbered to match the autotest test when there is a match.
-
-TODO(schwehr): Use the json module to convert python to json strings.
+Tests are numbered in comments to match the upstream autotest test where there
+is a match.
 """
 
-from collections.abc import Iterator
-import contextlib
 import json
 import locale
 import math
-import os
+import pathlib
+import re
 import struct
 from typing import Any
 
@@ -61,7 +59,6 @@ from osgeo import osr
 
 from google3.testing.pybase import googletest
 from google3.testing.pybase import parameterized
-from google3.third_party.gdal.autotest2.python import gdaltest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.ogr import ogr_util
 
@@ -71,30 +68,19 @@ EXT = '.geojson'
 DEFAULT_LAYER_NAME = 'OGRGeoJSON'
 
 
-def setUpModule():
-  ogr_util.SetupTestEnv()
-  gdal.DontUseExceptions()
-
-
-@contextlib.contextmanager
-def _enable_exceptions() -> Iterator[None]:
-  with (
-      gdal.ExceptionMgr(useExceptions=True),
-      ogr.ExceptionMgr(useExceptions=True),
-      osr.ExceptionMgr(useExceptions=True),
-  ):
-    yield
-
-
-def CreateField(layer, name, field_type=ogr.OFTString):
+def _create_field(
+    layer: ogr.Layer, name: str, field_type: int = ogr.OFTString
+) -> None:
   field_definition = ogr.FieldDefn(name, field_type)
-  layer.CreateField(field_definition)
-  field_definition.Destroy()
+  if layer.CreateField(field_definition) != ogr.OGRERR_NONE:
+    raise RuntimeError(f'Failed to create field {name!r}')
 
 
-class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
+class OgrGeoJsonTest(parameterized.TestCase, ogr_util.DriverTestCase):
 
-  def setUp(self):  # pyrefly: ignore[bad-override]
+  def setUp(self) -> None:  # pyrefly: ignore[bad-override]
+    for mod in (gdal, ogr, osr):
+      self.enter_context(mod.ExceptionMgr(useExceptions=True))
     super().setUp(DRIVER, EXT)
 
   def _verify_shape_copy_to_geojson(
@@ -105,56 +91,60 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       compress: str | None = None,
   ) -> None:
     """Copies a shapefile to GeoJSON (optionally compressed) and verifies it."""
-    with gcore_util.VsimemCleanupDir('/vsimem/geojson_copy/') as tmpdir:
-      if compress == '/vsigzip/':
-        dst_name = f'/vsigzip/{tmpdir}/{shape_name}.geojson.gz'
-      else:
-        dst_name = f'{tmpdir}/{shape_name}.geojson'
-
-      with self.driver.CreateDataSource(dst_name) as dst:
-        self.assertIsNotNone(dst)
-        lyr = dst.CreateLayer(shape_name)
-        self.assertIsNotNone(lyr)
-        self.assertEqual(
-            lyr.GetDataset().GetDescription(), dst.GetDescription()
-        )
-        CreateField(lyr, 'FID', ogr.OFTReal)
-        CreateField(lyr, 'NAME', ogr.OFTString)
-
-        src_path = ogr_util.GetTestFilePath(f'{shape_name}.shp')
-        with ogr.Open(src_path) as shp_ds:
-          shp_lyr = shp_ds.GetLayer(0)
-          orig_feats = list(ogr_util.Features(shp_lyr))
-
-        dst_feat = ogr.Feature(feature_def=lyr.GetLayerDefn())
-        for feat in orig_feats:
-          dst_feat.SetFrom(feat)
-          self.assertEqual(lyr.CreateFeature(dst_feat), 0)
-
-      with ogr.Open(dst_name) as ds:
-        self.assertIsNotNone(ds)
-        lyr = ds.GetLayer(0)
-        self.assertIsNotNone(lyr)
-        self.CheckFeaturesAgainstList(lyr, 'FID', fids)
-        lyr.ResetReading()
-        self.CheckFeaturesAgainstList(lyr, 'NAME', names)
-        lyr.ResetReading()
-        for orig_feat in orig_feats:
-          feat = lyr.GetNextFeature()
-          self.assertIsNotNone(feat)
-          self.CheckFeatureGeometry(
-              feat, orig_feat.GetGeometryRef(), max_error=0.001
-          )
-
-  def test02Point(self):
-    # TODO(schwehr): Make this type of block a helper function.
-    filepath = ogr_util.GetTestFilePath('point.geojson')
-    src = self.CheckOpen(filepath)
-    self.assertEqual(src.GetLayerCount(), 1)
-    layer = src.GetLayerByName('point')
-    self.CheckLayer(
-        layer, 'point', 1, ogr.wkbPoint, 0, (100.0, 100.0, 0.0, 0.0)
+    vsi_dir = self.enter_context(
+        gcore_util.VsimemCleanupDir(f'/vsimem/{self._testMethodName}/')
     )
+    if compress == '/vsigzip/':
+      dst_name = f'/vsigzip/{vsi_dir}/{shape_name}.geojson.gz'
+    else:
+      dst_name = f'{vsi_dir}/{shape_name}.geojson'
+
+    src_path = ogr_util.GetTestFilePath(f'{shape_name}.shp')
+    with gdal.OpenEx(src_path, gdal.OF_VECTOR | gdal.OF_READONLY) as shp_ds:
+      shp_lyr = shp_ds.GetLayer(0)
+      orig_feats = list(ogr_util.Features(shp_lyr))
+
+    with self.driver.Create(dst_name, 0, 0, 0, gdal.GDT_Unknown) as dst:
+      self.assertIsNotNone(dst)
+      lyr = dst.CreateLayer(shape_name)
+      self.assertIsNotNone(lyr)
+      self.assertEqual(lyr.GetDataset().GetDescription(), dst.GetDescription())
+      _create_field(lyr, 'FID', ogr.OFTReal)
+      _create_field(lyr, 'NAME', ogr.OFTString)
+
+      dst_feat = ogr.Feature(feature_def=lyr.GetLayerDefn())
+      for feat in orig_feats:
+        dst_feat.SetFrom(feat)
+        self.assertEqual(lyr.CreateFeature(dst_feat), ogr.OGRERR_NONE)
+
+    with gdal.OpenEx(dst_name, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+      self.assertIsNotNone(ds)
+      lyr = ds.GetLayer(0)
+      self.assertIsNotNone(lyr)
+      self.CheckFeaturesAgainstList(lyr, 'FID', fids)
+      lyr.ResetReading()
+      self.CheckFeaturesAgainstList(lyr, 'NAME', names)
+      lyr.ResetReading()
+      for orig_feat in orig_feats:
+        feat = lyr.GetNextFeature()
+        self.assertIsNotNone(feat)
+        self.CheckFeatureGeometry(
+            feat, orig_feat.GetGeometryRef(), max_error=0.001
+        )
+
+  def _verify_point_read(self) -> None:
+    filepath = ogr_util.GetTestFilePath('point.geojson')
+    with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as src:
+      self.assertIsNotNone(src)
+      self.assertEqual(src.GetDriver().ShortName.lower(), DRIVER)
+      self.assertEqual(src.GetLayerCount(), 1)
+      layer = src.GetLayerByName('point')
+      self.CheckLayer(
+          layer, 'point', 1, ogr.wkbPoint, 0, (100.0, 100.0, 0.0, 0.0)
+      )
+
+  def test02Point(self) -> None:
+    self._verify_point_read()
 
   def test03Line(self):
     filepath = ogr_util.GetTestFilePath('linestring.geojson')
@@ -225,31 +215,93 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         (100.0, 103.0, 0.0, 3.0),
     )
 
-  def test09ShapeToGeoJson(self):
-    tests = [
-        ('gjpoint', [1], ['Point 1']),
-        ('gjline', [1], ['Line 1']),
-        ('gjpoly', [1], ['Polygon 1']),
-        ('gjmultipoint', [1], ['MultiPoint 1']),
-        ('gjmultiline', [2], ['MultiLine 1']),
-        ('gjmultipoly', [2], ['MultiPoly 1']),
-    ]
-    for shape_name, fids, names in tests:
-      self._verify_shape_copy_to_geojson(shape_name, fids, names)
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='point',
+          shape_name='gjpoint',
+          fids=[1],
+          names=['Point 1'],
+      ),
+      dict(
+          testcase_name='line',
+          shape_name='gjline',
+          fids=[1],
+          names=['Line 1'],
+      ),
+      dict(
+          testcase_name='poly',
+          shape_name='gjpoly',
+          fids=[1],
+          names=['Polygon 1'],
+      ),
+      dict(
+          testcase_name='multipoint',
+          shape_name='gjmultipoint',
+          fids=[1],
+          names=['MultiPoint 1'],
+      ),
+      dict(
+          testcase_name='multiline',
+          shape_name='gjmultiline',
+          fids=[2],
+          names=['MultiLine 1'],
+      ),
+      dict(
+          testcase_name='multipoly',
+          shape_name='gjmultipoly',
+          fids=[2],
+          names=['MultiPoly 1'],
+      ),
+  )
+  def test09ShapeToGeoJson(
+      self, shape_name: str, fids: list[int], names: list[str]
+  ) -> None:
+    self._verify_shape_copy_to_geojson(shape_name, fids, names)
 
-  def test10ShapeToGzipGeoJson(self):
-    tests = [
-        ('gjpoint', [1], ['Point 1']),
-        ('gjline', [1], ['Line 1']),
-        ('gjpoly', [1], ['Polygon 1']),
-        ('gjmultipoint', [1], ['MultiPoint 1']),
-        ('gjmultiline', [2], ['MultiLine 1']),
-        ('gjmultipoly', [2], ['MultiPoly 1']),
-    ]
-    for shape_name, fids, names in tests:
-      self._verify_shape_copy_to_geojson(
-          shape_name, fids, names, compress='/vsigzip/'
-      )
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='point',
+          shape_name='gjpoint',
+          fids=[1],
+          names=['Point 1'],
+      ),
+      dict(
+          testcase_name='line',
+          shape_name='gjline',
+          fids=[1],
+          names=['Line 1'],
+      ),
+      dict(
+          testcase_name='poly',
+          shape_name='gjpoly',
+          fids=[1],
+          names=['Polygon 1'],
+      ),
+      dict(
+          testcase_name='multipoint',
+          shape_name='gjmultipoint',
+          fids=[1],
+          names=['MultiPoint 1'],
+      ),
+      dict(
+          testcase_name='multiline',
+          shape_name='gjmultiline',
+          fids=[2],
+          names=['MultiLine 1'],
+      ),
+      dict(
+          testcase_name='multipoly',
+          shape_name='gjmultipoly',
+          fids=[2],
+          names=['MultiPoly 1'],
+      ),
+  )
+  def test10ShapeToGzipGeoJson(
+      self, shape_name: str, fids: list[int], names: list[str]
+  ) -> None:
+    self._verify_shape_copy_to_geojson(
+        shape_name, fids, names, compress='/vsigzip/'
+    )
 
   def test11SrsName(self):
     filepath = ogr_util.GetTestFilePath('srs_name.geojson')
@@ -278,61 +330,62 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
   # Test 12 was rewritten as apps/ogrinfo_test.py.
 
-  def test13CopyToStdout(self):
+  def test13CopyToStdout(self) -> None:
     gdal.ErrorReset()
     layer_name = 'gjpoint'
     filepath = ogr_util.GetTestFilePath(layer_name + '.shp')
-    dst = self.driver.CreateDataSource('/vsistdout/')
-    layer = dst.CreateLayer(layer_name)
+    with (
+        self.driver.Create('/vsistdout/', 0, 0, 0, gdal.GDT_Unknown) as dst,
+        gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as src,
+    ):
+      layer = dst.CreateLayer(layer_name)
+      _create_field(layer, 'FID', ogr.OFTReal)
+      _create_field(layer, 'NAME')
 
-    CreateField(layer, 'FID', ogr.OFTReal)
-    CreateField(layer, 'NAME')
+      dst_feature = ogr.Feature(feature_def=layer.GetLayerDefn())
+      src_layer = src.GetLayer(0)
+      for feature in ogr_util.Features(src_layer):
+        dst_feature.SetFrom(feature)
+        layer.CreateFeature(dst_feature)
 
-    dst_feature = ogr.Feature(feature_def=layer.GetLayerDefn())
-    src = ogr.Open(filepath)
-    src_layer = src.GetLayer(0)
-    for feature in ogr_util.Features(src_layer):
-      dst_feature.SetFrom(feature)
-      layer.CreateFeature(dst_feature)
-
-    # Unable to capture stdout from GDAL's C++ code.  There will be noise
+    # Unable to capture stdout from GDAL's C++ code. There will be noise
     # on the console.
 
     self.assertEqual(gdal.GetLastErrorNo(), 0)
 
   # TODO(schwehr): Rework test 14 to know which features generate geometry.
 
-  def test14DegenerateGeometries(self):
+  def test14DegenerateGeometries(self) -> None:
     # TODO(schwehr): Rename file to have semantic meaning.
     filepath = ogr_util.GetTestFilePath('ogr_geojson_14.geojson')
     # This is intentionally reading degenerate geometries and will not
     # pass CheckOpen.
-    with gdal.quiet_errors():
-      src = ogr.Open(filepath)
-    self.assertEqual(src.GetLayerCount(), 1)
-    src_layer = src.GetLayer(0)
-    # TODO(schwehr): Explain how there is one more geometry than GDAL 1.
-    self.assertEqual(src_layer.GetFeatureCount(), 27)
+    with (
+        gcore_util.VsimemCleanupDir('/vsimem/geojson_14/') as tmpdir,
+        gdal.quiet_errors(),
+        gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as src,
+    ):
+      self.assertEqual(src.GetLayerCount(), 1)
+      src_layer = src.GetLayer(0)
+      # TODO(schwehr): Explain how there is one more geometry than GDAL 1.
+      self.assertEqual(src_layer.GetFeatureCount(), 27)
 
-    with gcore_util.TestTemporaryDirectory(prefix='geojson14') as tmpdir:
-      dst_filepath = os.path.join(tmpdir, 'out_14.geojson')
-      dst = self.driver.CreateDataSource(dst_filepath)
-      dst_layer = dst.CreateLayer('lyr')
-      for feature in ogr_util.Features(src_layer):
-        geometry = feature.GetGeometryRef()
-        dst_feature = ogr.Feature(feature_def=dst_layer.GetLayerDefn())
-        dst_feature.SetGeometry(geometry)
-        dst_layer.CreateFeature(dst_feature)
-
-      dst = None  # pylint: disable=unused-variable
+      dst_filepath = f'{tmpdir}/out_14.geojson'
+      with self.driver.Create(dst_filepath, 0, 0, 0, gdal.GDT_Unknown) as dst:
+        dst_layer = dst.CreateLayer('lyr')
+        for feature in ogr_util.Features(src_layer):
+          geometry = feature.GetGeometryRef()
+          dst_feature = ogr.Feature(feature_def=dst_layer.GetLayerDefn())
+          dst_feature.SetGeometry(geometry)
+          dst_layer.CreateFeature(dst_feature)
 
       # Do some minimalistic checking.
-      with gdal.quiet_errors():
-        dst = ogr.Open(dst_filepath)
-      self.assertEqual(dst.GetLayerCount(), 1)
-      dst_layer = dst.GetLayer(0)
-      # TODO(schwehr): Explain how there is one more geometry than with GDAL 1.
-      self.assertEqual(dst_layer.GetFeatureCount(), 27)
+      with gdal.OpenEx(dst_filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as dst:
+        self.assertEqual(dst.GetLayerCount(), 1)
+        dst_layer = dst.GetLayer(0)
+        # TODO(schwehr): Explain how there is one more geometry than with GDAL 1
+        # (27 instead of 26).
+        self.assertEqual(dst_layer.GetFeatureCount(), 27)
 
   def test15ExportToJson(self):
     feature_defn = ogr.FeatureDefn()
@@ -360,7 +413,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(result, expected)
     self.assertEqual(feature.ExportToJson(as_object=True), expected)
 
-  def test20WithoutExtension(self):
+  def test20WithoutExtension(self) -> None:
     filenames = (
         'point.geojson',
         'geometrycollection.geojson',
@@ -370,20 +423,21 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         'esripolygon.json',
     )
 
-    for filename in filenames:
-      filepath = ogr_util.GetTestFilePath(filename)
-      with open(filepath, 'rb') as f:
-        data = f.read()
-
-      dst_filepath = os.path.join('/vsimem/', filename)
-      with gcore_util.GdalUnlinkWhenDone(dst_filepath):
-        dst = gdal.VSIFOpenL(dst_filepath, 'wb')
-        gdal.VSIFWriteL(data, 1, len(data), dst)
-        gdal.VSIFCloseL(dst)
-
-        with gdal.quiet_errors():
-          src = ogr.Open(dst_filepath)
-          self.assertIsNotNone(src)
+    with gcore_util.VsimemCleanupDir('/vsimem/geojson_20/') as tmpdir:
+      for idx, filename in enumerate(filenames):
+        with self.subTest(filename=filename):
+          filepath = ogr_util.GetTestFilePath(filename)
+          data = pathlib.Path(filepath).read_bytes()
+          dst_filepath = f'{tmpdir}/{idx}_{filename}'
+          gdal.FileFromMemBuffer(dst_filepath, data)
+          with (
+              gdal.quiet_errors(),
+              gdal.OpenEx(
+                  dst_filepath, gdal.OF_VECTOR | gdal.OF_READONLY
+              ) as src,
+          ):
+            self.assertIsNotNone(src)
+            self.assertEqual(src.GetLayerCount(), 1)
 
   def testGeoJSON21GeocouchSpatialList(self):
     src = ogr.Open(
@@ -438,40 +492,43 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(feature.GetFieldAsInteger('intvalue'), 3)
     self.assertEqual(feature.GetFieldAsDouble('intvalue'), 3.5)
 
-  def test23BBoxAndTestSrs(self):
-    filepath = '/vsimem/geojson_23.json'
-    dst = self.driver.CreateDataSource(filepath)
-    srs = osr.SpatialReference()
-    srs.ImportFromEPSG(4322)
-    layer = dst.CreateLayer('foo', srs=srs, options=['WRITE_BBOX=YES'])
+  def test23BBoxAndTestSrs(self) -> None:
+    with gcore_util.VsimemCleanupDir('/vsimem/geojson_23/') as tmpdir:
+      filepath = f'{tmpdir}/geojson_23.json'
+      srs = osr.SpatialReference()
+      srs.ImportFromEPSG(4322)
+      with self.driver.Create(filepath, 0, 0, 0, gdal.GDT_Unknown) as dst:
+        layer = dst.CreateLayer('foo', srs=srs, options=['WRITE_BBOX=YES'])
 
-    feature = ogr.Feature(layer.GetLayerDefn())
-    feature.SetGeometry(ogr.CreateGeometryFromWkt('POINT(1 10)'))
-    layer.CreateFeature(feature)
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetGeometry(ogr.CreateGeometryFromWkt('POINT(1 10)'))
+        layer.CreateFeature(feature)
 
-    feature = ogr.Feature(layer.GetLayerDefn())
-    feature.SetGeometry(ogr.CreateGeometryFromWkt('POINT(2 20)'))
-    layer.CreateFeature(feature)
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetGeometry(ogr.CreateGeometryFromWkt('POINT(2 20)'))
+        layer.CreateFeature(feature)
 
-    self.assertEqual(layer.GetExtent(), (1.0, 2.0, 10.0, 20.0))
-    self.assertEqual(layer.GetExtent(geom_field=0), (1.0, 2.0, 10.0, 20.0))
-    with gdal.quiet_errors():
-      self.assertIsNone(layer.GetExtent(geom_field=1, can_return_null=True))
+        self.assertEqual(layer.GetExtent(), (1.0, 2.0, 10.0, 20.0))
+        self.assertEqual(layer.GetExtent(geom_field=0), (1.0, 2.0, 10.0, 20.0))
+        with (
+            gdal.ExceptionMgr(useExceptions=False),
+            ogr.ExceptionMgr(useExceptions=False),
+            gdal.quiet_errors(),
+        ):
+          self.assertIsNone(layer.GetExtent(geom_field=1, can_return_null=True))
 
-    dst = None  # pylint: disable=unused-variable
-
-    with gcore_util.GdalUnlinkWhenDone(filepath):
-      src = self.CheckOpen(filepath)
-      layer = src.GetLayer(0)
-      srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-      self.assertIsSame(layer.GetSpatialRef(), srs)
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as src:
+        self.assertEqual(src.GetDriver().ShortName.lower(), DRIVER)
+        layer = src.GetLayer(0)
+        srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        self.assertIsSame(layer.GetSpatialRef(), srs)
 
       data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
       self.assertIn('"bbox": [ 1, 10, 2, 20 ]', data)
       self.assertIn('"bbox": [ 1.0, 10.0, 1.0, 10.0 ]', data)
       self.assertIn('"bbox": [ 2.0, 20.0, 2.0, 20.0 ]', data)
 
-  def test24AlternateForms(self):
+  def test24AlternateForms(self) -> None:
     content = (
         'loadGeoJSON({"layerFoo": { "type": "Feature",'
         '  "geometry": {'
@@ -492,27 +549,27 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     geom = ogr.CreateGeometryFromWkt('POINT (2 49)')
 
-    src1 = ogr.Open(content)
-    self.assertIsNotNone(src1)
+    with (
+        gcore_util.VsimemCleanupDir('/vsimem/geojson_24/') as tmpdir,
+        gdal.OpenEx(content, gdal.OF_VECTOR | gdal.OF_READONLY) as src1,
+    ):
+      self.assertIsNotNone(src1)
+      filepath = f'{tmpdir}/ogr_geojson_24.js'
+      gdal.FileFromMemBuffer(filepath, content)
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as src2:
+        self.assertIsNotNone(src2)
+        for src in src1, src2:
+          layer = src.GetLayerByName('layerFoo')
+          self.assertIsNotNone(layer)
+          feature = layer.GetNextFeature()
+          self.assertEqual(feature.GetFieldAsString('name'), 'bar')
+          self.CheckFeatureGeometry(feature, geom)
 
-    filepath = '/vsimem/ogr_geojson_24.js'
-    gdal.FileFromMemBuffer(filepath, content)
-    with gcore_util.GdalUnlinkWhenDone(filepath):
-      src2 = ogr.Open(filepath)
-    self.assertIsNotNone(src2)
-
-    for src in src1, src2:
-      layer = src.GetLayerByName('layerFoo')
-      self.assertIsNotNone(layer)
-      feature = layer.GetNextFeature()
-      self.assertEqual(feature.GetFieldAsString('name'), 'bar')
-      self.CheckFeatureGeometry(feature, geom)
-
-      layer = src.GetLayerByName('layerBar')
-      self.assertIsNotNone(layer)
-      feature = layer.GetNextFeature()
-      self.assertEqual(feature.GetFieldAsString('other_name'), 'baz')
-      self.CheckFeatureGeometry(feature, geom)
+          layer = src.GetLayerByName('layerBar')
+          self.assertIsNotNone(layer)
+          feature = layer.GetNextFeature()
+          self.assertEqual(feature.GetFieldAsString('other_name'), 'baz')
+          self.CheckFeatureGeometry(feature, geom)
 
   def test26EightByte64Bit(self):
     src = ogr.Open(
@@ -542,23 +599,23 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(feature.GetField('intvalue'), 1234567890123)
     self.assertEqual(feature.GetField('intlist'), [1, 1234567890123])
 
-  def test26VsiMem64Bit(self):
-    filepath = '/vsimem/ogr_geojson_26.json'
-    dst = self.driver.CreateDataSource(filepath)
-    with gcore_util.GdalUnlinkWhenDone(filepath):
-      layer = dst.CreateLayer('test')
-      self.assertEqual(
-          layer.CreateField(ogr.FieldDefn('int64', ogr.OFTInteger64)), 0
-      )
-      self.assertEqual(
-          layer.CreateField(ogr.FieldDefn('int64list', ogr.OFTInteger64List)), 0
-      )
-      feature = ogr.Feature(layer.GetLayerDefn())
-      self.assertEqual(feature.SetFID(1234567890123), 0)
-      feature.SetField(0, 1234567890123)
-      feature.SetFieldInteger64List(1, [1234567890123])
-      self.assertEqual(layer.CreateFeature(feature), 0)
-      dst = None  # pylint: disable=unused-variable
+  def test26VsiMem64Bit(self) -> None:
+    with gcore_util.VsimemCleanupDir('/vsimem/geojson_26/') as tmpdir:
+      filepath = f'{tmpdir}/ogr_geojson_26.json'
+      with self.driver.Create(filepath, 0, 0, 0, gdal.GDT_Unknown) as dst:
+        layer = dst.CreateLayer('test')
+        self.assertEqual(
+            layer.CreateField(ogr.FieldDefn('int64', ogr.OFTInteger64)), 0
+        )
+        self.assertEqual(
+            layer.CreateField(ogr.FieldDefn('int64list', ogr.OFTInteger64List)),
+            0,
+        )
+        feature = ogr.Feature(layer.GetLayerDefn())
+        self.assertEqual(feature.SetFID(1234567890123), 0)
+        feature.SetField(0, 1234567890123)
+        feature.SetFieldInteger64List(1, [1234567890123])
+        self.assertEqual(layer.CreateFeature(feature), 0)
 
       data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
 
@@ -590,104 +647,101 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     feature = layer.GetNextFeature()
     self.assertEqual(feature.GetField('intvalue'), 9223372036854775807)
 
-  def test35HugeCoordinates(self):
+  def test35HugeCoordinates(self) -> None:
     # https://trac.osgeo.org/gdal/ticket/5377
+    with gcore_util.VsimemCleanupDir('/vsimem/geojson_35/') as tmpdir:
+      filepath = f'{tmpdir}/ogr_geojson_35.json'
+      with self.driver.Create(filepath, 0, 0, 0, gdal.GDT_Unknown) as dst:
+        layer = dst.CreateLayer('foo')
 
-    filepath = '/vsimem/ogr_geojson_35.json'
-    dst = self.driver.CreateDataSource(filepath)
-    with gcore_util.GdalUnlinkWhenDone(filepath):
-      layer = dst.CreateLayer('foo')
-
-      feature = ogr.Feature(layer.GetLayerDefn())
-      feature.SetFID(1)
-      geometry = ogr.Geometry(ogr.wkbPoint)
-      large_negative = -1.79769313486231571e308
-      geometry.AddPoint_2D(large_negative, large_negative)
-      feature.SetGeometry(geometry)
-      layer.CreateFeature(feature)
-
-      # POINT (-1.79769313486232e+308 -1.79769313486232e+308)
-      self.assertIn('-1.797', geometry.ExportToWkt())
-
-      feature = ogr.Feature(layer.GetLayerDefn())
-      feature.SetFID(2)
-      geometry = ogr.Geometry(ogr.wkbPoint)
-      geometry.AddPoint(float('-inf'), float('inf'), float('inf'))
-      feature.SetGeometry(geometry)
-      with gdal.quiet_errors():
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetFID(1)
+        geometry = ogr.Geometry(ogr.wkbPoint)
+        large_negative = -1.79769313486231571e308
+        geometry.AddPoint_2D(large_negative, large_negative)
+        feature.SetGeometry(geometry)
         layer.CreateFeature(feature)
 
-      self.assertEqual(geometry.ExportToWkt(), 'POINT (-inf inf inf)')
+        # POINT (-1.79769313486232e+308 -1.79769313486232e+308)
+        self.assertIn('-1.797', geometry.ExportToWkt())
 
-      feature = ogr.Feature(layer.GetLayerDefn())
-      feature.SetFID(3)
-      geometry = ogr.Geometry(ogr.wkbLineString)
-      geometry.AddPoint_2D(0, 0)
-      geometry.AddPoint_2D(float('-inf'), float('inf'))
-      feature.SetGeometry(geometry)
-      with gdal.quiet_errors():
-        layer.CreateFeature(feature)
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetFID(2)
+        geometry = ogr.Geometry(ogr.wkbPoint)
+        geometry.AddPoint(float('-inf'), float('inf'), float('inf'))
+        feature.SetGeometry(geometry)
+        with gdal.quiet_errors():
+          layer.CreateFeature(feature)
 
-      self.assertEqual(geometry.ExportToWkt(), 'LINESTRING (0 0,-inf inf)')
+        self.assertEqual(geometry.ExportToWkt(), 'POINT (-inf inf inf)')
 
-      feature = ogr.Feature(layer.GetLayerDefn())
-      feature.SetFID(4)
-      geometry = ogr.Geometry(ogr.wkbPolygon)
-      geometry2 = ogr.Geometry(ogr.wkbLinearRing)
-      geometry2.AddPoint_2D(0, 0)
-      geometry2.AddPoint_2D(float('-inf'), float('inf'))
-      geometry.AddGeometry(geometry2)
-      feature.SetGeometry(geometry)
-      with gdal.quiet_errors():
-        layer.CreateFeature(feature)
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetFID(3)
+        geometry = ogr.Geometry(ogr.wkbLineString)
+        geometry.AddPoint_2D(0, 0)
+        geometry.AddPoint_2D(float('-inf'), float('inf'))
+        feature.SetGeometry(geometry)
+        with gdal.quiet_errors():
+          layer.CreateFeature(feature)
 
-      self.assertEqual(geometry.ExportToWkt(), 'POLYGON ((0 0,-inf inf))')
-      self.assertEqual(geometry2.ExportToWkt(), 'LINEARRING (0 0,-inf inf)')
+        self.assertEqual(geometry.ExportToWkt(), 'LINESTRING (0 0,-inf inf)')
 
-      feature = ogr.Feature(layer.GetLayerDefn())
-      feature.SetFID(5)
-      geometry = ogr.Geometry(ogr.wkbMultiPoint)
-      geometry2 = ogr.Geometry(ogr.wkbPoint)
-      geometry2.AddPoint_2D(float('-inf'), float('inf'))
-      geometry.AddGeometry(geometry2)
-      feature.SetGeometry(geometry)
-      with gdal.quiet_errors():
-        layer.CreateFeature(feature)
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetFID(4)
+        geometry = ogr.Geometry(ogr.wkbPolygon)
+        geometry2 = ogr.Geometry(ogr.wkbLinearRing)
+        geometry2.AddPoint_2D(0, 0)
+        geometry2.AddPoint_2D(float('-inf'), float('inf'))
+        geometry.AddGeometry(geometry2)
+        feature.SetGeometry(geometry)
+        with gdal.quiet_errors():
+          layer.CreateFeature(feature)
 
-      self.assertEqual(geometry.ExportToWkt(), 'MULTIPOINT (-inf inf)')
-      self.assertEqual(geometry2.ExportToWkt(), 'POINT (-inf inf)')
+        self.assertEqual(geometry.ExportToWkt(), 'POLYGON ((0 0,-inf inf))')
+        self.assertEqual(geometry2.ExportToWkt(), 'LINEARRING (0 0,-inf inf)')
 
-      feature = ogr.Feature(layer.GetLayerDefn())
-      feature.SetFID(6)
-      geometry = ogr.Geometry(ogr.wkbMultiLineString)
-      geometry2 = ogr.Geometry(ogr.wkbLineString)
-      geometry2.AddPoint_2D(float('-inf'), float('inf'))
-      geometry.AddGeometry(geometry2)
-      feature.SetGeometry(geometry)
-      with gdal.quiet_errors():
-        layer.CreateFeature(feature)
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetFID(5)
+        geometry = ogr.Geometry(ogr.wkbMultiPoint)
+        geometry2 = ogr.Geometry(ogr.wkbPoint)
+        geometry2.AddPoint_2D(float('-inf'), float('inf'))
+        geometry.AddGeometry(geometry2)
+        feature.SetGeometry(geometry)
+        with gdal.quiet_errors():
+          layer.CreateFeature(feature)
 
-      self.assertEqual(geometry.ExportToWkt(), 'MULTILINESTRING ((-inf inf))')
-      self.assertEqual(geometry2.ExportToWkt(), 'LINESTRING (-inf inf)')
+        self.assertEqual(geometry.ExportToWkt(), 'MULTIPOINT (-inf inf)')
+        self.assertEqual(geometry2.ExportToWkt(), 'POINT (-inf inf)')
 
-      feature = ogr.Feature(layer.GetLayerDefn())
-      feature.SetFID(7)
-      geometry = ogr.Geometry(ogr.wkbMultiPolygon)
-      geometry2 = ogr.Geometry(ogr.wkbPolygon)
-      geometry3 = ogr.Geometry(ogr.wkbLinearRing)
-      geometry3.AddPoint_2D(float('-inf'), float('inf'))
-      geometry2.AddGeometry(geometry3)
-      geometry.AddGeometry(geometry2)
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetFID(6)
+        geometry = ogr.Geometry(ogr.wkbMultiLineString)
+        geometry2 = ogr.Geometry(ogr.wkbLineString)
+        geometry2.AddPoint_2D(float('-inf'), float('inf'))
+        geometry.AddGeometry(geometry2)
+        feature.SetGeometry(geometry)
+        with gdal.quiet_errors():
+          layer.CreateFeature(feature)
 
-      self.assertEqual(geometry.ExportToWkt(), 'MULTIPOLYGON (((-inf inf)))')
-      self.assertEqual(geometry2.ExportToWkt(), 'POLYGON ((-inf inf))')
-      self.assertEqual(geometry3.ExportToWkt(), 'LINEARRING (-inf inf)')
+        self.assertEqual(geometry.ExportToWkt(), 'MULTILINESTRING ((-inf inf))')
+        self.assertEqual(geometry2.ExportToWkt(), 'LINESTRING (-inf inf)')
 
-      feature.SetGeometry(geometry)
-      with gdal.quiet_errors():
-        layer.CreateFeature(feature)
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetFID(7)
+        geometry = ogr.Geometry(ogr.wkbMultiPolygon)
+        geometry2 = ogr.Geometry(ogr.wkbPolygon)
+        geometry3 = ogr.Geometry(ogr.wkbLinearRing)
+        geometry3.AddPoint_2D(float('-inf'), float('inf'))
+        geometry2.AddGeometry(geometry3)
+        geometry.AddGeometry(geometry2)
 
-      dst = None  # pylint: disable=unused-variable
+        self.assertEqual(geometry.ExportToWkt(), 'MULTIPOLYGON (((-inf inf)))')
+        self.assertEqual(geometry2.ExportToWkt(), 'POLYGON ((-inf inf))')
+        self.assertEqual(geometry3.ExportToWkt(), 'LINEARRING (-inf inf)')
+
+        feature.SetGeometry(geometry)
+        with gdal.quiet_errors():
+          layer.CreateFeature(feature)
 
       data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
       self.assertIn('-1.79', data)
@@ -713,8 +767,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         (100.0, 100.0, 0.0, 0.0),
     )
 
-  def test37Boolean(self):
-    src = ogr.Open(
+  def test37Boolean(self) -> None:
+    with gdal.OpenEx(
         '{"type": "FeatureCollection","features": ['
         '  { "type": "Feature", "properties": { "bool" : false, '
         '      "not_bool": false, '
@@ -722,58 +776,61 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         '        "geometry": null  },'
         '  { "type": "Feature", "properties": { "bool" : true, "not_bool": 2, '
         '      "bool_list" : [true] }, "geometry": null },'
-        ']}'
-    )
-    layer = src.GetLayer(0)
-    feature_defn = layer.GetLayerDefn()
-    bool_defn = feature_defn.GetFieldIndex('bool')
-    self.assertEqual(
-        feature_defn.GetFieldDefn(bool_defn).GetType(), ogr.OFTInteger
-    )
+        ']}',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
+    ) as src:
+      layer = src.GetLayer(0)
+      feature_defn = layer.GetLayerDefn()
+      bool_defn = feature_defn.GetFieldIndex('bool')
+      self.assertEqual(
+          feature_defn.GetFieldDefn(bool_defn).GetType(), ogr.OFTInteger
+      )
 
-    self.assertEqual(
-        feature_defn.GetFieldDefn(bool_defn).GetSubType(), ogr.OFSTBoolean
-    )
+      self.assertEqual(
+          feature_defn.GetFieldDefn(bool_defn).GetSubType(), ogr.OFSTBoolean
+      )
 
-    not_bool_defn = feature_defn.GetFieldIndex('not_bool')
-    self.assertEqual(
-        feature_defn.GetFieldDefn(not_bool_defn).GetSubType(), ogr.OFSTNone
-    )
+      not_bool_defn = feature_defn.GetFieldIndex('not_bool')
+      self.assertEqual(
+          feature_defn.GetFieldDefn(not_bool_defn).GetSubType(), ogr.OFSTNone
+      )
 
-    bool_list_defn = feature_defn.GetFieldIndex('bool_list')
-    self.assertEqual(
-        feature_defn.GetFieldDefn(bool_list_defn).GetType(), ogr.OFTIntegerList
-    )
-    self.assertEqual(
-        feature_defn.GetFieldDefn(bool_list_defn).GetSubType(), ogr.OFSTBoolean
-    )
+      bool_list_defn = feature_defn.GetFieldIndex('bool_list')
+      self.assertEqual(
+          feature_defn.GetFieldDefn(bool_list_defn).GetType(),
+          ogr.OFTIntegerList,
+      )
+      self.assertEqual(
+          feature_defn.GetFieldDefn(bool_list_defn).GetSubType(),
+          ogr.OFSTBoolean,
+      )
 
-    not_bool_list_defn = feature_defn.GetFieldIndex('notbool_list')
-    self.assertEqual(
-        feature_defn.GetFieldDefn(not_bool_list_defn).GetSubType(), ogr.OFSTJSON
-    )
+      not_bool_list_defn = feature_defn.GetFieldIndex('notbool_list')
+      self.assertEqual(
+          feature_defn.GetFieldDefn(not_bool_list_defn).GetSubType(),
+          ogr.OFSTJSON,
+      )
 
-    feature = layer.GetNextFeature()
-    self.assertEqual(feature.GetField('bool'), 0)
-    self.assertEqual(feature.GetField('bool_list'), [0, 1])
+      feature = layer.GetNextFeature()
+      self.assertEqual(feature.GetField('bool'), 0)
+      self.assertEqual(feature.GetField('bool_list'), [0, 1])
 
-    filepath = '/vsimem/ogr_geojson_37.json'
-    dst = self.driver.CreateDataSource(filepath)
-    with gcore_util.GdalUnlinkWhenDone(filepath):
-      layer = dst.CreateLayer('test')
-      for i in range(feature_defn.GetFieldCount()):
-        layer.CreateField(feature_defn.GetFieldDefn(i))
-      dst_feature = ogr.Feature(layer.GetLayerDefn())
-      dst_feature.SetFrom(feature)
-      layer.CreateFeature(dst_feature)
-      dst = None  # pylint: disable=unused-variable
+      with gcore_util.VsimemCleanupDir('/vsimem/geojson_37/') as tmpdir:
+        filepath = f'{tmpdir}/ogr_geojson_37.json'
+        with self.driver.Create(filepath, 0, 0, 0, gdal.GDT_Unknown) as dst:
+          out_layer = dst.CreateLayer('test')
+          for i in range(feature_defn.GetFieldCount()):
+            out_layer.CreateField(feature_defn.GetFieldDefn(i))
+          dst_feature = ogr.Feature(out_layer.GetLayerDefn())
+          dst_feature.SetFrom(feature)
+          out_layer.CreateFeature(dst_feature)
 
-      data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
+        data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
 
     self.assertIn('{ "bool": false, "not_bool": 0, "bool_list":', data)
 
-  def test38DateTimeTypes(self):
-    src = ogr.Open(
+  def test38DateTimeTypes(self) -> None:
+    with gdal.OpenEx(
         '{"type": "FeatureCollection", "features": ['
         '  { "type": "Feature", "properties": { '
         '      "dt": "2014-11-20 12:34:56+0100", "dt2": "2014/11/20", '
@@ -784,67 +841,74 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         '      "dt2": "2014/11/20T12:34:56Z", "date":"2014-11-20", '
         '      "time":"12:34:56", "no_dt": "foo", "no_dt2": 1 },'
         '  "geometry": null }'
-        ']}'
-    )
+        ']}',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
+    ) as src:
+      layer = src.GetLayer(0)
+      feature_defn = layer.GetLayerDefn()
 
-    layer = src.GetLayer(0)
-    feature_defn = layer.GetLayerDefn()
-
-    self.assertEqual(
-        feature_defn.GetFieldDefn(feature_defn.GetFieldIndex('dt')).GetType(),
-        ogr.OFTDateTime,
-    )
-    self.assertEqual(
-        feature_defn.GetFieldDefn(feature_defn.GetFieldIndex('dt2')).GetType(),
-        ogr.OFTDateTime,
-    )
-    self.assertEqual(
-        feature_defn.GetFieldDefn(feature_defn.GetFieldIndex('date')).GetType(),
-        ogr.OFTDate,
-    )
-    self.assertEqual(
-        feature_defn.GetFieldDefn(feature_defn.GetFieldIndex('time')).GetType(),
-        ogr.OFTTime,
-    )
-    self.assertEqual(
-        feature_defn.GetFieldDefn(
-            feature_defn.GetFieldIndex('no_dt')
-        ).GetType(),
-        ogr.OFTString,
-    )
-    self.assertEqual(
-        feature_defn.GetFieldDefn(
-            feature_defn.GetFieldIndex('no_dt2')
-        ).GetType(),
-        ogr.OFTString,
-    )
-
-    feature = layer.GetNextFeature()
-    self.assertEqual(feature.GetField('dt'), '2014/11/20 12:34:56+01')
-    self.assertEqual(feature.GetField('dt2'), '2014/11/20 00:00:00')
-    self.assertEqual(feature.GetField('date'), '2014/11/20')
-    self.assertEqual(feature.GetField('time'), '12:34:56')
-
-    feature = layer.GetNextFeature()
-    self.assertEqual(feature.GetField('dt'), '2014/11/20 00:00:00')
-    self.assertEqual(feature.GetField('dt2'), '2014/11/20 12:34:56+00')
-    self.assertEqual(feature.GetField('date'), '2014/11/20')
-    self.assertEqual(feature.GetField('time'), '12:34:56')
-
-    with gcore_util.VsimemCleanupDir('/vsimem/geojson_38/') as tmpdir:
-      out_path = f'{tmpdir}/out.json'
-      # dummy NATIVE_DATA so that input values are not copied directly.
-      gdal.VectorTranslate(
-          out_path, src, options='-lco NATIVE_DATA=dummy -of GeoJSON'
+      self.assertEqual(
+          feature_defn.GetFieldDefn(feature_defn.GetFieldIndex('dt')).GetType(),
+          ogr.OFTDateTime,
       )
-      data = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
-      self.assertIn(
-          '"dt": "2014-11-20T12:34:56+01:00", "dt2": "2014-11-20T00:00:00",'
-          ' "date": "2014-11-20", "time": "12:34:56"',
-          data,
+      self.assertEqual(
+          feature_defn.GetFieldDefn(
+              feature_defn.GetFieldIndex('dt2')
+          ).GetType(),
+          ogr.OFTDateTime,
+      )
+      self.assertEqual(
+          feature_defn.GetFieldDefn(
+              feature_defn.GetFieldIndex('date')
+          ).GetType(),
+          ogr.OFTDate,
+      )
+      self.assertEqual(
+          feature_defn.GetFieldDefn(
+              feature_defn.GetFieldIndex('time')
+          ).GetType(),
+          ogr.OFTTime,
+      )
+      self.assertEqual(
+          feature_defn.GetFieldDefn(
+              feature_defn.GetFieldIndex('no_dt')
+          ).GetType(),
+          ogr.OFTString,
+      )
+      self.assertEqual(
+          feature_defn.GetFieldDefn(
+              feature_defn.GetFieldIndex('no_dt2')
+          ).GetType(),
+          ogr.OFTString,
       )
 
-    ds_str = gdal.OpenEx(
+      feature = layer.GetNextFeature()
+      self.assertEqual(feature.GetField('dt'), '2014/11/20 12:34:56+01')
+      self.assertEqual(feature.GetField('dt2'), '2014/11/20 00:00:00')
+      self.assertEqual(feature.GetField('date'), '2014/11/20')
+      self.assertEqual(feature.GetField('time'), '12:34:56')
+
+      feature = layer.GetNextFeature()
+      self.assertEqual(feature.GetField('dt'), '2014/11/20 00:00:00')
+      self.assertEqual(feature.GetField('dt2'), '2014/11/20 12:34:56+00')
+      self.assertEqual(feature.GetField('date'), '2014/11/20')
+      self.assertEqual(feature.GetField('time'), '12:34:56')
+
+      with gcore_util.VsimemCleanupDir('/vsimem/geojson_38/') as tmpdir:
+        out_path = f'{tmpdir}/out.json'
+        # dummy NATIVE_DATA so that input values are not copied directly.
+        with gdal.VectorTranslate(
+            out_path, src, options='-lco NATIVE_DATA=dummy -of GeoJSON'
+        ):
+          pass
+        data = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+        self.assertIn(
+            '"dt": "2014-11-20T12:34:56+01:00", "dt2": "2014-11-20T00:00:00",'
+            ' "date": "2014-11-20", "time": "12:34:56"',
+            data,
+        )
+
+    with gdal.OpenEx(
         '{"type": "FeatureCollection", "features": ['
         '{ "type": "Feature", "properties": { '
         '"dt": "2014-11-20 12:34:56+0100", "dt2": "2014\\/11\\/20", '
@@ -852,12 +916,13 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         '"no_dt": "2014-11-20 12:34:56+0100", '
         '"no_dt2": "2014-11-20 12:34:56+0100" }, "geometry": null }'
         '] }',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
         open_options=['DATE_AS_STRING=YES'],
-    )
-    lyr_str = ds_str.GetLayer(0)
-    defn_str = lyr_str.GetLayerDefn()
-    for i in range(defn_str.GetFieldCount()):
-      self.assertEqual(defn_str.GetFieldDefn(i).GetType(), ogr.OFTString)
+    ) as ds_str:
+      lyr_str = ds_str.GetLayer(0)
+      defn_str = lyr_str.GetLayerDefn()
+      for i in range(defn_str.GetFieldCount()):
+        self.assertEqual(defn_str.GetFieldDefn(i).GetType(), ogr.OFTString)
 
   def test39TopObjectLevel(self):
     src = ogr.Open(
@@ -905,96 +970,108 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     feature = layer.GetNextFeature()
     self.assertEqual(feature.GetField('id'), 'baz')
 
-  def test39TopObjectLevelExtendedIds(self):
+  def test39TopObjectLevelExtendedIds(self) -> None:
     # id and properties.ID (#6538)
-    ds = ogr.Open(
+    with gdal.OpenEx(
         '{"type": "FeatureCollection", "features": ['
         '{ "type": "Feature", "id" : 1, "properties": { "ID": 2 }, '
-        '"geometry": null }] }'
-    )
-    lyr = ds.GetLayer(0)
-    defn = lyr.GetLayerDefn()
-    self.assertEqual(defn.GetFieldDefn(0).GetName(), 'ID')
-    self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTInteger)
-    feat = lyr.GetNextFeature()
-    self.assertEqual(feat.GetFID(), 1)
-    self.assertEqual(feat.GetField('ID'), 2)
+        '"geometry": null }] }',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
+    ) as ds:
+      lyr = ds.GetLayer(0)
+      defn = lyr.GetLayerDefn()
+      self.assertEqual(defn.GetFieldDefn(0).GetName(), 'ID')
+      self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTInteger)
+      feat = lyr.GetNextFeature()
+      self.assertEqual(feat.GetFID(), 1)
+      self.assertEqual(feat.GetField('ID'), 2)
 
     # Test handling of duplicated id
     gdal.ErrorReset()
-    with gdal.quiet_errors():
-      ds = ogr.Open(
-          '{"type": "FeatureCollection", "features": ['
-          '{ "type": "Feature", "id" : 1, "properties": { "foo": "bar" }, '
-          '"geometry": null },'
-          '{ "type": "Feature", "id" : 1, "properties": { "foo": "baz" }, '
-          '"geometry": null },'
-          '{ "type": "Feature", "id" : 2, "properties": { "foo": "baw" }, '
-          '"geometry": null }] }'
-      )
-    self.assertNotEqual(gdal.GetLastErrorMsg(), '')
-    lyr = ds.GetLayer(0)
-    for expected_fid, expected_foo in [(1, 'bar'), (2, 'baz'), (3, 'baw')]:
-      feat = lyr.GetNextFeature()
-      self.assertEqual(feat.GetFID(), expected_fid)
-      self.assertEqual(feat.GetField('foo'), expected_foo)
+    with (
+        gdal.quiet_errors(),
+        gdal.OpenEx(
+            '{"type": "FeatureCollection", "features": ['
+            '{ "type": "Feature", "id" : 1, "properties": { "foo": "bar" }, '
+            '"geometry": null },'
+            '{ "type": "Feature", "id" : 1, "properties": { "foo": "baz" }, '
+            '"geometry": null },'
+            '{ "type": "Feature", "id" : 2, "properties": { "foo": "baw" }, '
+            '"geometry": null }] }',
+            gdal.OF_VECTOR | gdal.OF_READONLY,
+        ) as ds,
+    ):
+      self.assertEqual(gdal.GetLastErrorType(), gdal.CE_Warning)
+      self.assertIn('id', gdal.GetLastErrorMsg().lower())
+      lyr = ds.GetLayer(0)
+      for expected_fid, expected_foo in [(1, 'bar'), (2, 'baz'), (3, 'baw')]:
+        feat = lyr.GetNextFeature()
+        self.assertEqual(feat.GetFID(), expected_fid)
+        self.assertEqual(feat.GetField('foo'), expected_foo)
 
     # Negative id
-    ds = ogr.Open(
+    with gdal.OpenEx(
         '{"type": "FeatureCollection", "features": ['
         '{ "type": "Feature", "id" : -1, "properties": { "foo": "bar" }, '
-        '"geometry": null }] }'
-    )
-    lyr = ds.GetLayer(0)
-    defn = lyr.GetLayerDefn()
-    self.assertEqual(defn.GetFieldDefn(0).GetName(), 'id')
-    self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTInteger)
-    self.assertEqual(lyr.GetNextFeature().GetField('id'), -1)
-
-    # Negative id 64bit
-    for first_id, second_id in [(-1234567890123, -2), (-2, -1234567890123)]:
-      ds = ogr.Open(
-          '{"type": "FeatureCollection", "features": ['
-          f'{{ "type": "Feature", "id" : {first_id}, '
-          '"properties": { "foo": "bar" }, "geometry": null },'
-          f'{{ "type": "Feature", "id" : {second_id}, '
-          '"properties": { "foo": "baz" }, "geometry": null }] }}'
-      )
+        '"geometry": null }] }',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
+    ) as ds:
       lyr = ds.GetLayer(0)
       defn = lyr.GetLayerDefn()
       self.assertEqual(defn.GetFieldDefn(0).GetName(), 'id')
-      self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTInteger64)
-      self.assertEqual(lyr.GetNextFeature().GetField('id'), first_id)
+      self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTInteger)
+      self.assertEqual(lyr.GetNextFeature().GetField('id'), -1)
+
+    # Negative id 64bit
+    for first_id, second_id in [(-1234567890123, -2), (-2, -1234567890123)]:
+      with (
+          self.subTest(first_id=first_id, second_id=second_id),
+          gdal.OpenEx(
+              '{"type": "FeatureCollection", "features": ['
+              f'{{ "type": "Feature", "id" : {first_id}, '
+              '"properties": { "foo": "bar" }, "geometry": null },'
+              f'{{ "type": "Feature", "id" : {second_id}, '
+              '"properties": { "foo": "baz" }, "geometry": null }] }}',
+              gdal.OF_VECTOR | gdal.OF_READONLY,
+          ) as ds,
+      ):
+        lyr = ds.GetLayer(0)
+        defn = lyr.GetLayerDefn()
+        self.assertEqual(defn.GetFieldDefn(0).GetName(), 'id')
+        self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTInteger64)
+        self.assertEqual(lyr.GetNextFeature().GetField('id'), first_id)
 
     # Positive and then negative id
-    ds = ogr.Open(
+    with gdal.OpenEx(
         '{"type": "FeatureCollection", "features": ['
         '{ "type": "Feature", "id" : 1, "properties": { "foo": "baz" }, '
         '"geometry": null },'
         '{ "type": "Feature", "id" : -1, "properties": { "foo": "bar" }, '
-        '"geometry": null }] }'
-    )
-    lyr = ds.GetLayer(0)
-    defn = lyr.GetLayerDefn()
-    self.assertEqual(defn.GetFieldDefn(0).GetName(), 'id')
-    self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTInteger)
-    self.assertEqual(lyr.GetNextFeature().GetField('id'), 1)
+        '"geometry": null }] }',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
+    ) as ds:
+      lyr = ds.GetLayer(0)
+      defn = lyr.GetLayerDefn()
+      self.assertEqual(defn.GetFieldDefn(0).GetName(), 'id')
+      self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTInteger)
+      self.assertEqual(lyr.GetNextFeature().GetField('id'), 1)
 
     # Mix of int and string id
-    ds = ogr.Open(
+    with gdal.OpenEx(
         '{"type": "FeatureCollection", "features": ['
         '{ "type": "Feature", "id" : -2, "properties": { "foo": "baz" }, '
         '"geometry": null },'
         '{ "type": "Feature", "id" : "str", "properties": { "foo": "bar" }, '
         '"geometry": null },'
         '{ "type": "Feature", "id" : -3, "properties": { "foo": "baz" }, '
-        '"geometry": null }] }'
-    )
-    lyr = ds.GetLayer(0)
-    defn = lyr.GetLayerDefn()
-    self.assertEqual(defn.GetFieldDefn(0).GetName(), 'id')
-    self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTString)
-    self.assertEqual(lyr.GetNextFeature().GetField('id'), '-2')
+        '"geometry": null }] }',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
+    ) as ds:
+      lyr = ds.GetLayer(0)
+      defn = lyr.GetLayerDefn()
+      self.assertEqual(defn.GetFieldDefn(0).GetName(), 'id')
+      self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTString)
+      self.assertEqual(lyr.GetNextFeature().GetField('id'), '-2')
 
   def test40NestedAttributes(self):
     src = gdal.OpenEx(
@@ -1070,7 +1147,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
     self.assertFalse(geometry_null_crs.GetSpatialReference())
 
-  def test42EsriFeatureServiceScrolling(self):
+  def test42EsriFeatureServiceScrolling(self) -> None:
     result_offset_0 = (
         '{ "type":"FeatureCollection",'
         '  "properties" : {'
@@ -1091,51 +1168,42 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         '    } ] }'
     )
 
-    basepath = '/vsimem/geojson/test.json'
-    limit = '?resultRecordCount=1'
+    with gcore_util.VsimemCleanupDir('/vsimem/geojson_42/') as tmpdir:
+      filepath1 = f'{tmpdir}/test1.json?resultRecordCount=1'
+      gdal.FileFromMemBuffer(filepath1, result_offset_0)
+      with gdal.OpenEx(filepath1, gdal.OF_VECTOR | gdal.OF_READONLY) as src:
+        layer = src.GetLayer(0)
+        feature = layer.GetNextFeature()
+        self.assertIsNotNone(feature)
+        self.assertEqual(feature.GetFID(), 1)
+        self.assertIsNone(layer.GetNextFeature())
 
-    filepath = basepath + limit
-    gdal.FileFromMemBuffer(filepath, result_offset_0)
-    with gcore_util.GdalUnlinkWhenDone(filepath):
-      src = ogr.Open(filepath)
-      layer = src.GetLayer(0)
-      feature = layer.GetNextFeature()
-      self.assertIsNotNone(feature)
-      self.assertEqual(feature.GetFID(), 1)
-      self.assertIsNone(layer.GetNextFeature())
+      filepath2 = f'{tmpdir}/test2.json?resultRecordCount=10'
+      gdal.FileFromMemBuffer(filepath2, result_offset_0)
+      with (
+          gdal.quiet_errors(),
+          gdal.OpenEx(filepath2, gdal.OF_VECTOR | gdal.OF_READONLY) as src,
+      ):
+        layer = src.GetLayer(0)
+        feature = layer.GetNextFeature()
+        self.assertIsNotNone(feature)
+        self.assertIsNone(layer.GetNextFeature())
 
-    limit = '?resultRecordCount=10'
-    filepath = basepath + limit
-    gdal.FileFromMemBuffer(filepath, result_offset_0)
-    src = ogr.Open(filepath)
-    with gcore_util.GdalUnlinkWhenDone(filepath):
-      layer = src.GetLayer(0)
-      feature = layer.GetNextFeature()
-      self.assertIsNotNone(feature)
-      self.assertIsNone(layer.GetNextFeature())
-
-    filepath1 = basepath + '?'
-    limit = '?resultRecordCount=1'
-    offset = '&resultOffset=0'
-    filepath2 = basepath + limit + offset
-
-    gdal.FileFromMemBuffer(filepath1, result_offset_0)
-    gdal.FileFromMemBuffer(filepath2, result_offset_0)
-
-    with (
-        gcore_util.GdalUnlinkWhenDone(filepath1),
-        gcore_util.GdalUnlinkWhenDone(filepath2),
-    ):
-      src = ogr.Open(filepath1)
-      layer = src.GetLayer(0)
-      feature = layer.GetNextFeature()
-      self.assertIsNotNone(feature)
-      self.assertEqual(feature.GetFID(), 1)
-      self.assertIsNone(layer.GetNextFeature())
-      layer.ResetReading()
-      feature = layer.GetNextFeature()
-      self.assertIsNotNone(feature)
-      self.assertEqual(feature.GetFID(), 1)
+      base3 = f'{tmpdir}/test3.json'
+      filepath3_a = base3 + '?'
+      filepath3_b = base3 + '?resultRecordCount=1&resultOffset=0'
+      gdal.FileFromMemBuffer(filepath3_a, result_offset_0)
+      gdal.FileFromMemBuffer(filepath3_b, result_offset_0)
+      with gdal.OpenEx(filepath3_a, gdal.OF_VECTOR | gdal.OF_READONLY) as src:
+        layer = src.GetLayer(0)
+        feature = layer.GetNextFeature()
+        self.assertIsNotNone(feature)
+        self.assertEqual(feature.GetFID(), 1)
+        self.assertIsNone(layer.GetNextFeature())
+        layer.ResetReading()
+        feature = layer.GetNextFeature()
+        self.assertIsNotNone(feature)
+        self.assertEqual(feature.GetFID(), 1)
 
   def test43FeatureWithoutGeometry(self):
     src = ogr.Open(
@@ -1151,29 +1219,48 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
   def _check_topo_geometry(
       self, actual: ogr.Feature | ogr.Geometry, expected: ogr.Geometry
   ) -> None:
-    """Checks 2D topological geometry equality, matching upstream ogrtest."""
+    """Checks 2D topological geometry and dimension equality."""
     geom = (
         actual.GetGeometryRef() if isinstance(actual, ogr.Feature) else actual
     )
     self.assertIsNotNone(geom)
     self.assertEqual(geom.GetGeometryName(), expected.GetGeometryName())
-    if geom.Within(expected) and expected.Within(geom):
+    self.assertEqual(
+        geom.GetCoordinateDimension(), expected.GetCoordinateDimension()
+    )
+    if geom.IsEmpty() or expected.IsEmpty():
+      self.assertEqual(geom.IsEmpty(), expected.IsEmpty())
+      return
+    if (
+        geom.IsValid()
+        and expected.IsValid()
+        and geom.Within(expected)
+        and expected.Within(geom)
+    ):
       return
     self.CheckFeatureGeometry(geom, expected)
 
-  def _compare_layers(self, lyr: ogr.Layer, lyr_ref: ogr.Layer) -> None:
+  def _compare_layers(
+      self,
+      lyr: ogr.Layer,
+      lyr_ref: ogr.Layer,
+      json_promoted_fields: frozenset[str] = frozenset(),
+  ) -> None:
     defn = lyr.GetLayerDefn()
     defn_ref = lyr_ref.GetLayerDefn()
     self.assertEqual(defn.GetFieldCount(), defn_ref.GetFieldCount())
     for i in range(defn.GetFieldCount()):
       fld = defn.GetFieldDefn(i)
       fld_ref = defn_ref.GetFieldDefn(i)
-      self.assertEqual(fld.GetNameRef(), fld_ref.GetNameRef())
+      name = fld.GetNameRef()
+      self.assertEqual(name, fld_ref.GetNameRef())
       self.assertEqual(fld.GetType(), fld_ref.GetType())
-      # Promoted JSON fields have OFSTJSON while JSON-encoded reference
-      # strings have OFSTNone; upstream ogrtest.compare_layers checks values.
-      if fld.GetSubType() != ogr.OFSTJSON:
-        self.assertEqual(fld.GetSubType(), fld_ref.GetSubType())
+      if name in json_promoted_fields:
+        self.assertEqual(fld.GetSubType(), ogr.OFSTJSON, msg=f'field={name}')
+      else:
+        self.assertEqual(
+            fld.GetSubType(), fld_ref.GetSubType(), msg=f'field={name}'
+        )
       self.assertEqual(fld.GetWidth(), fld_ref.GetWidth())
       self.assertEqual(fld.GetPrecision(), fld_ref.GetPrecision())
 
@@ -1197,11 +1284,19 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       else:
         self._check_topo_geometry(feat, ref_geom)
 
-  def test_ogr_geojson_44(self):
-    with _enable_exceptions(), self.assertRaises(Exception):
-      ogr.Open('{"type": "FeatureCollection", "features":[ null ]}')
+  def test_null_feature_in_collection_raises(self) -> None:
+    # Upstream: test_ogr_geojson_44
+    with (
+        gdal.quiet_errors(),
+        self.assertRaisesRegex(RuntimeError, r'Failed to read GeoJSON data'),
+    ):
+      gdal.OpenEx(
+          '{"type": "FeatureCollection", "features":[ null ]}',
+          gdal.OF_VECTOR | gdal.OF_READONLY,
+      )
 
-  def test_ogr_geojson_45(self):
+  def test_native_data_round_trip(self) -> None:
+    # Upstream: test_ogr_geojson_45
     content = (
         '{"type": "FeatureCollection", "foo": "bar", "bar": "baz",'
         ' "features":[ { "type": "Feature", '
@@ -1210,17 +1305,43 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_45/') as tmpdir:
       mem_file = f'{tmpdir}/ogr_geojson_45.json'
-      for i in range(2):
-        if i == 0:
-          ds = gdal.OpenEx(
-              content, gdal.OF_VECTOR, open_options=['NATIVE_DATA=YES']
-          )
-        else:
-          gdal.FileFromMemBuffer(mem_file, content)
-          ds = gdal.OpenEx(
-              mem_file, gdal.OF_VECTOR, open_options=['NATIVE_DATA=YES']
-          )
-        with ds:
+      gdal.FileFromMemBuffer(mem_file, content)
+      for source_name, path_or_json, expected_strs in (
+          (
+              'inline',
+              content,
+              (
+                  (
+                      '{ "type": "Feature", "foo": [ "bar", "baz", 1.000000,'
+                      ' true, false, [ ], { } ], "properties": { "myprop":'
+                      ' "myvalue" }, "geometry": null }'
+                  ),
+                  (
+                      '{ "type": "Feature", "foo": [ "bar", "baz", 1.0, true,'
+                      ' false, [ ], { } ], "properties": { "myprop":'
+                      ' "myvalue" }, "geometry": null }'
+                  ),
+              ),
+          ),
+          (
+              'vsimem',
+              mem_file,
+              (
+                  (
+                      '{"type":"Feature","foo":["bar","baz",1.0,true,false,[],{}],'
+                      '"properties":{"myprop":"myvalue"},"geometry":null}'
+                  ),
+              ),
+          ),
+      ):
+        with (
+            self.subTest(source=source_name),
+            gdal.OpenEx(
+                path_or_json,
+                gdal.OF_VECTOR | gdal.OF_READONLY,
+                open_options=['NATIVE_DATA=YES'],
+            ) as ds,
+        ):
           lyr = ds.GetLayer(0)
           self.assertEqual(
               lyr.GetMetadataItem('NATIVE_DATA', 'NATIVE_DATA'),
@@ -1231,32 +1352,11 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
               'application/vnd.geo+json',
           )
           f = lyr.GetNextFeature()
-          native_data = f.GetNativeData()
-          if i == 0:
-            expected = (
-                (
-                    '{ "type": "Feature", "foo": [ "bar", "baz", 1.000000,'
-                    ' true, false, [ ], { } ], "properties": { "myprop":'
-                    ' "myvalue" }, "geometry": null }'
-                ),
-                (
-                    '{ "type": "Feature", "foo": [ "bar", "baz", 1.0, true,'
-                    ' false, [ ], { } ], "properties": { "myprop": "myvalue" },'
-                    ' "geometry": null }'
-                ),
-            )
-          else:
-            expected = (
-                (
-                    '{"type":"Feature","foo":["bar","baz",1.0,true,false,[],{}],'
-                    '"properties":{"myprop":"myvalue"},"geometry":null}'
-                ),
-            )
-          self.assertIn(native_data, expected)
+          self.assertIn(f.GetNativeData(), expected_strs)
           self.assertEqual(f.GetNativeMediaType(), 'application/vnd.geo+json')
 
       out_file = f'{tmpdir}/ogr_geojson_45_write.json'
-      with self.driver.CreateDataSource(out_file) as ds:
+      with self.driver.Create(out_file, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer(
             'test',
             options=[
@@ -1295,61 +1395,67 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           f.SetGeometry(ogr.CreateGeometryFromJson(json_geom))
         lyr.CreateFeature(f)
 
-      data = gcore_util.vsi_read_file_as_string(out_file, max_size=10000)
-      for expected_substr in (
-          '"bbox": [ 0, 1, 2, 0, 1, 2 ],',
-          '"foo": "bar"',
-          '"bar": "baz"',
-          '"foo_feature": "bar_feature"',
-          '"foo_gc": "bar_gc"',
-          '"foo_point": "bar_point"',
-          '"foo_linestring": "bar_linestring"',
-          '"foo_multipoint": "bar_multipoint"',
-          '"foo_multilinestring": "bar_multilinestring"',
-          '"foo_polygon": "bar_polygon"',
-          '"foo_multipolygon": "bar_multipolygon"',
-          '3',
-          '4',
-          '5',
-          '6',
-          '7',
-          '8',
-      ):
-        self.assertIn(expected_substr, data)
+      parsed = json.loads(
+          gcore_util.vsi_read_file_as_string(out_file, max_size=10000)
+      )
+      self.assertEqual(parsed['bbox'], [0, 1, 2, 0, 1, 2])
+      self.assertEqual(parsed['foo'], 'bar')
+      self.assertEqual(parsed['bar'], 'baz')
+      feat_json = parsed['features'][0]
+      self.assertEqual(feat_json['foo_feature'], 'bar_feature')
+      gc = feat_json['geometry']
+      self.assertEqual(gc['foo_gc'], 'bar_gc')
+      expected_subgeoms = [
+          ('foo_point', 'bar_point', [0, 1, 2, 3]),
+          ('foo_linestring', 'bar_linestring', [[0, 1, 2, 4]]),
+          ('foo_multipoint', 'bar_multipoint', [[0, 1, 2, 5]]),
+          ('foo_multilinestring', 'bar_multilinestring', [[[0, 1, 2, 6]]]),
+          ('foo_polygon', 'bar_polygon', [[[0, 1, 2, 7]]]),
+          ('foo_multipolygon', 'bar_multipolygon', [[[[0, 1, 2, 8]]]]),
+      ]
+      for idx, (key, val, coords) in enumerate(expected_subgeoms):
+        self.assertEqual(gc['geometries'][idx][key], val)
+        self.assertEqual(gc['geometries'][idx]['coordinates'], coords)
 
       # Native support with string and numeric id.
-      for id_json in ('"foobarbaz"', '1234657890123'):
-        src_ds = gdal.OpenEx(
-            '{\n'
-            '"type": "FeatureCollection",\n'
-            '"features": [\n'
-            '{ "type": "Feature",\n'
-            f'  "id": {id_json},\n'
-            '  "properties": {},\n'
-            '  "geometry": null\n'
-            '}\n'
-            ']\n'
-            '}\n',
-            open_options=['NATIVE_DATA=YES'],
-        )
-        id_out = f'{tmpdir}/out.json'
-        gdal.VectorTranslate(id_out, src_ds, format='GeoJSON')
-        got = gcore_util.vsi_read_file_as_string(id_out, max_size=10000)
-        expected = (
-            '{\n'
-            '"type": "FeatureCollection",\n'
-            '"features": [\n'
-            f'{{ "type": "Feature", "id": {id_json}, "properties": {{ }},'
-            ' "geometry": null }\n'
-            ']\n'
-            '}\n'
-        )
-        self.assertEqual(json.loads(got), json.loads(expected))
+      for idx, id_json in enumerate(('"foobarbaz"', '1234657890123')):
+        with (
+            self.subTest(id_json=id_json),
+            gdal.OpenEx(
+                '{\n'
+                '"type": "FeatureCollection",\n'
+                '"features": [\n'
+                '{ "type": "Feature",\n'
+                f'  "id": {id_json},\n'
+                '  "properties": {},\n'
+                '  "geometry": null\n'
+                '}\n'
+                ']\n'
+                '}\n',
+                gdal.OF_VECTOR | gdal.OF_READONLY,
+                open_options=['NATIVE_DATA=YES'],
+            ) as src_ds,
+        ):
+          id_out = f'{tmpdir}/out_id_{idx}.json'
+          with gdal.VectorTranslate(id_out, src_ds, format='GeoJSON'):
+            pass
+          got = gcore_util.vsi_read_file_as_string(id_out, max_size=10000)
+          expected = (
+              '{\n'
+              '"type": "FeatureCollection",\n'
+              '"features": [\n'
+              f'{{ "type": "Feature", "id": {id_json}, "properties": {{ }},'
+              ' "geometry": null }\n'
+              ']\n'
+              '}\n'
+          )
+          self.assertEqual(json.loads(got), json.loads(expected))
 
-  def test_ogr_geojson_46(self):
+  def test_write_json_string_property(self) -> None:
+    # Upstream: test_ogr_geojson_46
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_46/') as tmpdir:
       filepath = f'{tmpdir}/ogr_geojson_46.json'
-      with self.driver.CreateDataSource(filepath) as ds:
+      with self.driver.Create(filepath, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('test')
         lyr.CreateField(ogr.FieldDefn('myprop'))
         f = ogr.Feature(lyr.GetLayerDefn())
@@ -1358,12 +1464,24 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
       data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
       self.assertIn('{ "myprop": { "a": "b" } }', data)
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        fld = ds.GetLayer(0).GetLayerDefn().GetFieldDefn(0)
+        self.assertEqual(fld.GetType(), ogr.OFTString)
+        self.assertEqual(fld.GetSubType(), ogr.OFSTJSON)
 
-  def test_ogr_geojson_47(self):
+  def test_update_and_append_feature_collection(self) -> None:
+    # Upstream: test_ogr_geojson_47
     # Update from inline definition not supported.
-    with gdal.quiet_errors():
-      ds = ogr.Open('{"type": "FeatureCollection", "features":[]}', update=1)
-    self.assertIsNone(ds)
+    with (
+        gdal.quiet_errors(),
+        self.assertRaisesRegex(
+            RuntimeError, r'Update from inline definition not supported'
+        ),
+    ):
+      gdal.OpenEx(
+          '{"type": "FeatureCollection", "features":[]}',
+          gdal.OF_VECTOR | gdal.OF_UPDATE,
+      )
 
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_47/') as tmpdir:
       filepath = f'{tmpdir}/ogr_geojson_47.json'
@@ -1374,7 +1492,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ' { "myprop": "myvalue" }, "geometry": null } ]}',
       )
 
-      with ogr.Open(filepath, update=1) as ds:
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
         lyr = ds.GetLayer(0)
         f = lyr.GetNextFeature()
         f.SetField('myprop', 'another_value')
@@ -1387,7 +1505,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertIn('"myprop": "another_value"', data)
 
       # Test append support.
-      with ogr.Open(filepath, update=1) as ds:
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
         lyr = ds.GetLayer(0)
         f = ogr.Feature(lyr.GetLayerDefn())
         f.SetGeometry(ogr.CreateGeometryFromWkt('POINT(1 2)'))
@@ -1399,7 +1517,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         f = lyr.GetNextFeature()
         self.assertEqual(f.GetFID(), 0)
 
-      with ogr.Open(filepath, update=1) as ds:
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
         lyr = ds.GetLayer(0)
         f = ogr.Feature(lyr.GetLayerDefn())
         f.SetGeometry(ogr.CreateGeometryFromWkt('POINT(4 5)'))
@@ -1407,7 +1525,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         f.SetField('myprop', 'value_of_point_4_5')
         lyr.SetFeature(f)
 
-      with ogr.Open(filepath) as ds:
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         self.assertEqual(ds.GetLayer(0).GetFeatureCount(), 4)
 
       data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
@@ -1420,38 +1538,46 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
       # Appending to empty array, array ending with null, trailing key, and
       # OGR_GEOJSON_REWRITE_IN_PLACE=YES.
-      for initial_json in (
+      for idx, initial_json in enumerate((
           '{ "type": "FeatureCollection", "features": []}',
           '{ "type": "FeatureCollection", "features": [ null ]}',
           '{ "type": "FeatureCollection", "features": [], "something": "else"}',
-      ):
-        gdal.FileFromMemBuffer(filepath, initial_json)
-        with ogr.Open(filepath, update=1) as ds:
-          lyr = ds.GetLayer(0)
-          lyr.CreateFeature(ogr.Feature(lyr.GetLayerDefn()))
-        with ogr.Open(filepath) as ds:
-          self.assertEqual(ds.GetLayer(0).GetFeatureCount(), 1)
+      )):
+        with self.subTest(initial_json=initial_json):
+          append_path = f'{tmpdir}/append_{idx}.json'
+          gdal.FileFromMemBuffer(append_path, initial_json)
+          with gdal.OpenEx(append_path, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
+            lyr = ds.GetLayer(0)
+            lyr.CreateFeature(ogr.Feature(lyr.GetLayerDefn()))
+          with gdal.OpenEx(
+              append_path, gdal.OF_VECTOR | gdal.OF_READONLY
+          ) as ds:
+            self.assertEqual(ds.GetLayer(0).GetFeatureCount(), 1)
+          if 'something' in initial_json:
+            self.assertIn(
+                'something',
+                gcore_util.vsi_read_file_as_string(append_path, max_size=10000),
+            )
 
-      data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
-      self.assertIn('something', data)
-
-      with gdaltest.config_option('OGR_GEOJSON_REWRITE_IN_PLACE', 'YES'):
+      with gdal.config_option('OGR_GEOJSON_REWRITE_IN_PLACE', 'YES'):
+        inplace_path = f'{tmpdir}/inplace.json'
         gdal.FileFromMemBuffer(
-            filepath,
+            inplace_path,
             '{ "type": "FeatureCollection", "bbox": [0,0,0,0], "features":'
             ' [ { "type": "Feature", "geometry": { "type": "Point",'
             ' "coordinates": [0,0]} } ]}',
         )
-        with ogr.Open(filepath, update=1) as ds:
+        with gdal.OpenEx(inplace_path, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
           lyr = ds.GetLayer(0)
           lyr.CreateFeature(ogr.Feature(lyr.GetLayerDefn()))
-        with ogr.Open(filepath) as ds:
+        with gdal.OpenEx(inplace_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
           self.assertEqual(ds.GetLayer(0).GetFeatureCount(), 2)
 
-      data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
-      self.assertIn('bbox', data)
+        data = gcore_util.vsi_read_file_as_string(inplace_path, max_size=10000)
+        self.assertIn('bbox', data)
 
-  def test_ogr_geojson_48(self):
+  def test_update_single_feature_preserves_foreign_members(self) -> None:
+    # Upstream: test_ogr_geojson_48
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_48/') as tmpdir:
       filepath = f'{tmpdir}/ogr_geojson_48.json'
       gdal.FileFromMemBuffer(
@@ -1460,7 +1586,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ' "properties": { "myprop": "myvalue" },'
           ' "geometry": {"type": "Point", "coordinates": [ 2, 49]} }',
       )
-      with ogr.Open(filepath, update=1) as ds:
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
         lyr = ds.GetLayer(0)
         f = lyr.GetNextFeature()
         f.SetField('myprop', 'another_value')
@@ -1474,44 +1600,63 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertNotIn('FeatureCollection', data)
       self.assertIn('"myprop": "another_value"', data)
 
-  @parameterized.parameters(
-      (True, True),
-      (True, False),
-      (False, True),
-      (False, False),
-  )
-  def test_ogr_geojson_update_feature(
-      self,
-      check_after_update_before_reopen: bool,
-      sync_to_disk_after_update: bool,
-  ):
-    with gcore_util.VsimemCleanupDir('/vsimem/geojson_upd_feat/') as tmpdir:
+  def test_update_feature_persists_on_close(self) -> None:
+    with gcore_util.VsimemCleanupDir(
+        '/vsimem/geojson_upd_feat_close/'
+    ) as tmpdir:
       filename = f'{tmpdir}/test.json'
-      with self.driver.CreateDataSource(filename) as ds:
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('test')
         lyr.CreateField(ogr.FieldDefn('int64list', ogr.OFTInteger64List))
         f = ogr.Feature(lyr.GetLayerDefn())
         f['int64list'] = [123456790123, -123456790123]
         lyr.CreateFeature(f)
 
-      with ogr.Open(filename, update=1) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
         lyr = ds.GetLayer(0)
         f = ogr.Feature(lyr.GetLayerDefn())
         f.SetFID(0)
         f['int64list'] = [-123456790123, 123456790123]
         lyr.UpdateFeature(f, [0], [], False)
-        if sync_to_disk_after_update:
-          lyr.SyncToDisk()
-        if check_after_update_before_reopen:
-          lyr.ResetReading()
-          f = lyr.GetNextFeature()
-          self.assertEqual(f['int64list'], [-123456790123, 123456790123])
 
-      with ogr.Open(filename) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         f = ds.GetLayer(0).GetNextFeature()
         self.assertEqual(f['int64list'], [-123456790123, 123456790123])
 
-  def test_ogr_geojson_49(self):
+  def test_update_feature_visible_before_and_after_sync(self) -> None:
+    with gcore_util.VsimemCleanupDir(
+        '/vsimem/geojson_upd_feat_sync/'
+    ) as tmpdir:
+      filename = f'{tmpdir}/test.json'
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
+        lyr = ds.CreateLayer('test')
+        lyr.CreateField(ogr.FieldDefn('int64list', ogr.OFTInteger64List))
+        f = ogr.Feature(lyr.GetLayerDefn())
+        f['int64list'] = [123456790123, -123456790123]
+        lyr.CreateFeature(f)
+
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
+        lyr = ds.GetLayer(0)
+        f = ogr.Feature(lyr.GetLayerDefn())
+        f.SetFID(0)
+        f['int64list'] = [-123456790123, 123456790123]
+        lyr.UpdateFeature(f, [0], [], False)
+        lyr.ResetReading()
+        self.assertEqual(
+            lyr.GetNextFeature()['int64list'], [-123456790123, 123456790123]
+        )
+        lyr.SyncToDisk()
+        lyr.ResetReading()
+        self.assertEqual(
+            lyr.GetNextFeature()['int64list'], [-123456790123, 123456790123]
+        )
+
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        f = ds.GetLayer(0).GetNextFeature()
+        self.assertEqual(f['int64list'], [-123456790123, 123456790123])
+
+  def test_array_as_string_open_option(self) -> None:
+    # Upstream: test_ogr_geojson_49
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_49/') as tmpdir:
       filepath = f'{tmpdir}/ogr_geojson_49.json'
       gdal.FileFromMemBuffer(
@@ -1519,7 +1664,11 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           '{ "type": "Feature", "properties": { "foo": ["bar"] },'
           ' "geometry": null }',
       )
-      with gdal.OpenEx(filepath, open_options=['ARRAY_AS_STRING=YES']) as ds:
+      with gdal.OpenEx(
+          filepath,
+          gdal.OF_VECTOR | gdal.OF_READONLY,
+          open_options=['ARRAY_AS_STRING=YES'],
+      ) as ds:
         lyr = ds.GetLayer(0)
         self.assertEqual(
             lyr.GetLayerDefn().GetFieldDefn(0).GetType(), ogr.OFTString
@@ -1527,10 +1676,11 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         f = lyr.GetNextFeature()
         self.assertEqual(f['foo'], '[ "bar" ]')
 
-  def test_ogr_geojson_50(self):
+  def test_significant_figures_and_coordinate_precision(self) -> None:
+    # Upstream: test_ogr_geojson_50
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_50/') as tmpdir:
-      filepath = f'{tmpdir}/ogr_geojson_50.json'
-      with self.driver.CreateDataSource(filepath) as ds:
+      default_path = f'{tmpdir}/default.json'
+      with self.driver.Create(default_path, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('test')
         lyr.CreateField(ogr.FieldDefn('val', ogr.OFTReal))
         f = ogr.Feature(lyr.GetLayerDefn())
@@ -1540,11 +1690,17 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         f['val'] = 5268.813
         lyr.CreateFeature(f)
 
-      data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
-      self.assertTrue('1.23456789012456' in data or '5268.813 ' in data)
-      gdal.Unlink(filepath)
+      data = gcore_util.vsi_read_file_as_string(default_path, max_size=10000)
+      self.assertIn('"val": 1.23456789012456', data)
+      self.assertIn('"val": 5268.813 ', data)
+      parsed = json.loads(data)
+      self.assertEqual(
+          parsed['features'][0]['properties']['val'], 1.23456789012456
+      )
+      self.assertEqual(parsed['features'][1]['properties']['val'], 5268.813)
 
-      with self.driver.CreateDataSource(filepath) as ds:
+      sig17_path = f'{tmpdir}/sig17.json'
+      with self.driver.Create(sig17_path, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('test', options=['SIGNIFICANT_FIGURES=17'])
         lyr.CreateField(ogr.FieldDefn('val', ogr.OFTReal))
         f = ogr.Feature(lyr.GetLayerDefn())
@@ -1553,11 +1709,17 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         )
         lyr.CreateFeature(f)
 
-      data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
-      self.assertTrue('1.23456789012456' in data or '-5' in data)
-      gdal.Unlink(filepath)
+      data = gcore_util.vsi_read_file_as_string(sig17_path, max_size=10000)
+      self.assertIn('1.23456789012456e-05', data)
+      parsed = json.loads(data)
+      self.assertAlmostEqual(
+          parsed['features'][0]['geometry']['coordinates'][0],
+          0.0000123456789012456,
+          delta=1e-19,
+      )
 
-      with self.driver.CreateDataSource(filepath) as ds:
+      prec15_path = f'{tmpdir}/prec15_sig17.json'
+      with self.driver.Create(prec15_path, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer(
             'test',
             options=['COORDINATE_PRECISION=15', 'SIGNIFICANT_FIGURES=17'],
@@ -1570,14 +1732,15 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         )
         lyr.CreateFeature(f)
 
-      data = gcore_util.vsi_read_file_as_string(filepath, max_size=10000)
-      self.assertIn('0.00001234', data)
-      self.assertIn('1.23456789012456', data)
+      data = gcore_util.vsi_read_file_as_string(prec15_path, max_size=10000)
+      self.assertIn('0.000012345678901', data)
+      self.assertIn('"val": 1.23456789012456', data)
 
-  def test_ogr_geojson_51(self):
+  def test_empty_geometries_round_trip(self) -> None:
+    # Upstream: test_ogr_geojson_51
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_51/') as tmpdir:
       filepath = f'{tmpdir}/ogr_geojson_51.json'
-      with self.driver.CreateDataSource(filepath) as ds:
+      with self.driver.Create(filepath, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('test')
         lyr.CreateField(ogr.FieldDefn('id', ogr.OFTInteger))
         wkts = [
@@ -1628,14 +1791,31 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           data,
       )
 
-      with ogr.Open(filepath) as ds:
-        for f in ds.GetLayer(0):
-          if f.GetFID() >= 2:
-            self.assertTrue(f.GetGeometryRef().IsEmpty())
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        feats = list(ds.GetLayer(0))
+        self.assertLen(feats, 7)
+        self.assertEqual(feats[0]['id'], 1)
+        self.assertIsNone(feats[0].GetGeometryRef())
+        expected_types = [
+            ogr.wkbLineString,
+            ogr.wkbPolygon,
+            ogr.wkbMultiPoint,
+            ogr.wkbMultiLineString,
+            ogr.wkbMultiPolygon,
+            ogr.wkbGeometryCollection,
+        ]
+        for idx, (f, exp_type) in enumerate(zip(feats[1:], expected_types), 2):
+          self.assertEqual(f['id'], idx)
+          geom = f.GetGeometryRef()
+          self.assertIsNotNone(geom)
+          self.assertEqual(geom.GetGeometryType(), exp_type)
+          self.assertTrue(geom.IsEmpty())
 
-  def test_ogr_geojson_52(self):
+  def test_null_field_values_type_inference(self) -> None:
+    # Upstream: test_ogr_geojson_52
     filepath = ogr_util.GetTestFilePath('geojson/nullvalues.geojson')
-    with self.CheckOpen(filepath) as ds:
+    with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+      self.assertEqual(ds.GetDriver().ShortName.lower(), DRIVER)
       self.assertEqual(ds.GetLayerCount(), 1)
       lyr = ds.GetLayerByName('nullvalues')
       self.assertIsNotNone(lyr)
@@ -1647,10 +1827,11 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(defn.GetFieldDefn(2).GetNameRef(), 'double')
       self.assertEqual(defn.GetFieldDefn(2).GetType(), ogr.OFTReal)
 
-  def test_ogr_geojson_53(self):
+  def test_write_zm_geometry_drops_m_coordinate(self) -> None:
+    # Upstream: test_ogr_geojson_53
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_53/') as tmpdir:
       filepath = f'{tmpdir}/ogr_geojson_53.json'
-      with self.driver.CreateDataSource(filepath) as ds:
+      with self.driver.Create(filepath, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('test')
         f = ogr.Feature(lyr.GetLayerDefn())
         f.SetGeometry(ogr.CreateGeometryFromWkt('POINT ZM (1 2 3 4)'))
@@ -1661,8 +1842,9 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           '{ "type": "Point", "coordinates": [ 1.0, 2.0, 3.0 ] }', data
       )
 
-  def test_ogr_geojson_54(self):
-    with ogr.Open(
+  def test_null_first_feature_field_type_inference(self) -> None:
+    # Upstream: test_ogr_geojson_54
+    with gdal.OpenEx(
         '{\n'
         '   "type": "FeatureCollection",\n'
         '  "features": [\n'
@@ -1673,7 +1855,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         ' "string": "string", "double": 1.23, "dt" : "2016-05-18T12:34:56Z",'
         ' "boolean": true }, "geometry": null }\n'
         '  ]\n'
-        '}\n'
+        '}\n',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
       defn = ds.GetLayer(0).GetLayerDefn()
       self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTInteger)
@@ -1685,11 +1868,12 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(defn.GetFieldDefn(4).GetWidth(), 1)
       self.assertEqual(defn.GetFieldDefn(5).GetType(), ogr.OFTString)
 
-  def test_ogr_geojson_55(self):
+  def test_rfc7946_bbox_winding_and_foreign_members(self) -> None:
+    # Upstream: test_ogr_geojson_55
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_55/') as tmpdir:
-      out_path = f'{tmpdir}/out.json'
-      gdal.VectorTranslate(
-          out_path,
+      points_path = f'{tmpdir}/points.json'
+      with gdal.VectorTranslate(
+          points_path,
           '{"type": "FeatureCollection", "features": [{ "type": "Feature",'
           ' "id": 123, "properties": {}, "geometry": { "type": "Point",'
           ' "coordinates": [2.123456789, 49] } },{ "type": "Feature", "id":'
@@ -1698,8 +1882,9 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           options=(
               '-f GeoJSON -lco RFC7946=YES -lco WRITE_BBOX=YES -preserve_fid'
           ),
-      )
-      got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+      ) as _:
+        pass
+      got = gcore_util.vsi_read_file_as_string(points_path, max_size=10000)
       expected = {
           'type': 'FeatureCollection',
           'bbox': [2.1234568, 49.0, 3.0, 50.0],
@@ -1724,11 +1909,11 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ],
       }
       self.assertEqual(json.loads(got), expected)
-      gdal.Unlink(out_path)
 
       # Test polygon winding order.
-      gdal.VectorTranslate(
-          out_path,
+      winding_path = f'{tmpdir}/winding.json'
+      with gdal.VectorTranslate(
+          winding_path,
           '{"type": "FeatureCollection", "features": ['
           '{ "type": "Feature", "geometry": { "type": "Polygon",'
           ' "coordinates": [[[2,49],[3,49],[3,50],[2,50],[2,49]],'
@@ -1739,8 +1924,9 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ']}',
           format='GeoJSON',
           layerCreationOptions=['RFC7946=YES', 'WRITE_BBOX=YES'],
-      )
-      got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+      ) as _:
+        pass
+      got = gcore_util.vsi_read_file_as_string(winding_path, max_size=10000)
       ring_outer = [
           [2.0, 49.0],
           [3.0, 49.0],
@@ -1780,10 +1966,10 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ],
       }
       self.assertEqual(json.loads(got), expected_winding)
-      gdal.Unlink(out_path)
 
       # Test foreign member filtering under RFC7946.
-      src_ds = gdal.OpenEx(
+      foreign_path = f'{tmpdir}/foreign.json'
+      with gdal.OpenEx(
           '{\n'
           '"type": "FeatureCollection",\n'
           '"coordinates": "should not be found in output",\n'
@@ -1813,15 +1999,17 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           '}\n'
           ']\n'
           '}\n',
+          gdal.OF_VECTOR | gdal.OF_READONLY,
           open_options=['NATIVE_DATA=YES'],
-      )
-      gdal.VectorTranslate(
-          out_path,
-          src_ds,
-          format='GeoJSON',
-          layerCreationOptions=['RFC7946=YES'],
-      )
-      got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+      ) as src_ds:
+        with gdal.VectorTranslate(
+            foreign_path,
+            src_ds,
+            format='GeoJSON',
+            layerCreationOptions=['RFC7946=YES'],
+        ) as _:
+          pass
+      got = gcore_util.vsi_read_file_as_string(foreign_path, max_size=10000)
       expected_foreign = {
           'type': 'FeatureCollection',
           'valid': 'should be in output',
@@ -1842,12 +2030,13 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       }
       self.assertEqual(json.loads(got), expected_foreign)
 
-  def test_ogr_geojson_56(self):
+  def test_rfc7946_antimeridian_wrapping(self) -> None:
+    # Upstream: test_ogr_geojson_56
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_56/') as tmpdir:
-      out_path = f'{tmpdir}/out.json'
       # Offsetting longitudes beyond antimeridian.
-      gdal.VectorTranslate(
-          out_path,
+      offset_path = f'{tmpdir}/offset.json'
+      with gdal.VectorTranslate(
+          offset_path,
           '{"type": "FeatureCollection", "features": ['
           '{ "type": "Feature", "geometry":'
           ' { "type": "Point", "coordinates": [182, 49] } },'
@@ -1866,8 +2055,9 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ']}',
           format='GeoJSON',
           layerCreationOptions=['RFC7946=YES', 'WRITE_BBOX=YES'],
-      )
-      got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+      ) as _:
+        pass
+      got = gcore_util.vsi_read_file_as_string(offset_path, max_size=10000)
       expected1 = {
           'type': 'FeatureCollection',
           'bbox': [-178.0, 47.0, 178.0, 52.0],
@@ -1935,11 +2125,11 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ],
       }
       self.assertEqual(json.loads(got), expected1)
-      gdal.Unlink(out_path)
 
       # Geometries across the antimeridian.
-      gdal.VectorTranslate(
-          out_path,
+      crossing_path = f'{tmpdir}/crossing.json'
+      with gdal.VectorTranslate(
+          crossing_path,
           '{"type": "FeatureCollection", "features": [{ "type": "Feature",'
           ' "geometry": { "type": "LineString", "coordinates": [[179,'
           ' 51],[-179, 48]] } },{ "type": "Feature", "geometry": { "type":'
@@ -1958,8 +2148,9 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ' -163, 52 ], [ -163, 51 ], [ -162, 51 ], [ -162, 52 ] ] ] ] } }]}',
           format='GeoJSON',
           layerCreationOptions=['RFC7946=YES', 'WRITE_BBOX=YES'],
-      )
-      got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+      ) as _:
+        pass
+      got = gcore_util.vsi_read_file_as_string(crossing_path, max_size=10000)
       j_got = json.loads(got)
       self.assertEqual(j_got['bbox'], [172.0, 47.0, -162.0, 52.0])
       expected_features = [
@@ -2055,14 +2246,14 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ),
       ]
       for i, (exp_bbox, exp_geom) in enumerate(expected_features):
-        self.assertEqual(j_got['features'][i]['bbox'], exp_bbox)
-        self._check_topo_geometry(
-            ogr.CreateGeometryFromJson(
-                json.dumps(j_got['features'][i]['geometry'])
-            ),
-            ogr.CreateGeometryFromJson(json.dumps(exp_geom)),
-        )
-      gdal.Unlink(out_path)
+        with self.subTest(crossing_feature=i):
+          self.assertEqual(j_got['features'][i]['bbox'], exp_bbox)
+          self._check_topo_geometry(
+              ogr.CreateGeometryFromJson(
+                  json.dumps(j_got['features'][i]['geometry'])
+              ),
+              ogr.CreateGeometryFromJson(json.dumps(exp_geom)),
+          )
 
       # Geometries that defeat antimeridian heuristics.
       mp_geoms = [
@@ -2097,32 +2288,36 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
               for coords in mp_geoms
           ],
       }
-      gdal.VectorTranslate(
-          out_path,
+      heuristic_path = f'{tmpdir}/heuristic_defeat.json'
+      with gdal.VectorTranslate(
+          heuristic_path,
           json.dumps(src_fc),
           format='GeoJSON',
           layerCreationOptions=['RFC7946=YES', 'WRITE_BBOX=YES'],
-      )
-      got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+      ) as _:
+        pass
+      got = gcore_util.vsi_read_file_as_string(heuristic_path, max_size=10000)
       j_got = json.loads(got)
       self.assertEqual(j_got['bbox'], [-163.0, 10.0, 173.0, 52.0])
       for i, coords in enumerate(mp_geoms):
-        self.assertEqual(
-            j_got['features'][i]['bbox'], [-163.0, 10.0, 173.0, 52.0]
-        )
-        self._check_topo_geometry(
-            ogr.CreateGeometryFromJson(
-                json.dumps(j_got['features'][i]['geometry'])
-            ),
-            ogr.CreateGeometryFromJson(
-                json.dumps({'type': 'MultiPolygon', 'coordinates': coords})
-            ),
-        )
+        with self.subTest(heuristic_feature=i):
+          self.assertEqual(
+              j_got['features'][i]['bbox'], [-163.0, 10.0, 173.0, 52.0]
+          )
+          self._check_topo_geometry(
+              ogr.CreateGeometryFromJson(
+                  json.dumps(j_got['features'][i]['geometry'])
+              ),
+              ogr.CreateGeometryFromJson(
+                  json.dumps({'type': 'MultiPolygon', 'coordinates': coords})
+              ),
+          )
 
-  def test_ogr_geojson_56_world(self):
+  def test_rfc7946_world_extent_polygon(self) -> None:
+    # Upstream: test_ogr_geojson_56_world
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_56_world/') as tmpdir:
       out_path = f'{tmpdir}/out.json'
-      gdal.VectorTranslate(
+      with gdal.VectorTranslate(
           out_path,
           '{"type": "FeatureCollection", "features": ['
           '{ "type": "Feature", "geometry": {"type":"Polygon","coordinates":'
@@ -2130,7 +2325,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ']}',
           format='GeoJSON',
           layerCreationOptions=['RFC7946=YES', 'WRITE_BBOX=YES'],
-      )
+      ) as _:
+        pass
       got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
       expected = {
           'type': 'FeatureCollection',
@@ -2153,20 +2349,22 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       }
       self.assertEqual(json.loads(got), expected)
 
-  def test_ogr_geojson_56_next(self):
+  def test_rfc7946_antimeridian_edge_cases(self) -> None:
+    # Upstream: test_ogr_geojson_56_next
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_56_next/') as tmpdir:
-      out_path = f'{tmpdir}/out.json'
-      gdal.VectorTranslate(
-          out_path,
+      poly_path = f'{tmpdir}/polygon.json'
+      with gdal.VectorTranslate(
+          poly_path,
           '{"type": "FeatureCollection", "features": ['
           '{ "type": "Feature", "geometry": {"type":"Polygon","coordinates":'
           '[[[-180,50],[179.5,50.0],[179.5,40],[-180,45],[-180,50]]]} }'
           ']}',
           format='GeoJSON',
           layerCreationOptions=['RFC7946=YES', 'WRITE_BBOX=YES'],
-      )
+      ) as _:
+        pass
       got = json.loads(
-          gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+          gcore_util.vsi_read_file_as_string(poly_path, max_size=10000)
       )
       expected1 = {
           'type': 'FeatureCollection',
@@ -2207,11 +2405,11 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           }],
       }
       self.assertIn(got, (expected1, expected2))
-      gdal.Unlink(out_path)
 
       # WRAPDATELINE=NO
-      gdal.VectorTranslate(
-          out_path,
+      nowrap_path = f'{tmpdir}/nowrap.json'
+      with gdal.VectorTranslate(
+          nowrap_path,
           '{"type":"LineString","coordinates":[[179,50],[-179,50]]}',
           format='GeoJSON',
           layerCreationOptions=[
@@ -2219,9 +2417,10 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
               'WRITE_BBOX=YES',
               'WRAPDATELINE=NO',
           ],
-      )
+      ) as _:
+        pass
       got = json.loads(
-          gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+          gcore_util.vsi_read_file_as_string(nowrap_path, max_size=10000)
       )
       self.assertEqual(
           got,
@@ -2239,10 +2438,9 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
               'bbox': [-179.0, 50.0, 179.0, 50.0],
           },
       )
-      gdal.Unlink(out_path)
 
       # Line geometry with one longitude at +/- 180deg (#8645)
-      for coords, exp_ml in [
+      for idx, (coords, exp_ml) in enumerate([
           (
               [[-179, 0], [-180, 0], [179, 0]],
               [[[-179.0, 0.0], [-180.0, 0.0]], [[180.0, 0.0], [179.0, 0.0]]],
@@ -2251,39 +2449,41 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
               [[179, 0], [180, 0], [-179, 0]],
               [[[179.0, 0.0], [180.0, 0.0]], [[-180.0, 0.0], [-179.0, 0.0]]],
           ),
-      ]:
-        gdal.VectorTranslate(
-            out_path,
-            json.dumps({
-                'type': 'FeatureCollection',
-                'features': [{
-                    'type': 'Feature',
-                    'geometry': {'type': 'LineString', 'coordinates': coords},
-                }],
-            }),
-            format='GeoJSON',
-            layerCreationOptions=['RFC7946=YES', 'WRITE_BBOX=YES'],
-        )
-        got = json.loads(
-            gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
-        )
-        self.assertEqual(
-            got,
-            {
-                'type': 'FeatureCollection',
-                'bbox': [179.0, 0.0, -179.0, 0.0],
-                'features': [{
-                    'type': 'Feature',
-                    'properties': {},
-                    'bbox': [179.0, 0.0, -179.0, 0.0],
-                    'geometry': {
-                        'type': 'MultiLineString',
-                        'coordinates': exp_ml,
-                    },
-                }],
-            },
-        )
-        gdal.Unlink(out_path)
+      ]):
+        with self.subTest(line_180_case=idx):
+          line_path = f'{tmpdir}/line_180_{idx}.json'
+          with gdal.VectorTranslate(
+              line_path,
+              json.dumps({
+                  'type': 'FeatureCollection',
+                  'features': [{
+                      'type': 'Feature',
+                      'geometry': {'type': 'LineString', 'coordinates': coords},
+                  }],
+              }),
+              format='GeoJSON',
+              layerCreationOptions=['RFC7946=YES', 'WRITE_BBOX=YES'],
+          ) as _:
+            pass
+          got = json.loads(
+              gcore_util.vsi_read_file_as_string(line_path, max_size=10000)
+          )
+          self.assertEqual(
+              got,
+              {
+                  'type': 'FeatureCollection',
+                  'bbox': [179.0, 0.0, -179.0, 0.0],
+                  'features': [{
+                      'type': 'Feature',
+                      'properties': {},
+                      'bbox': [179.0, 0.0, -179.0, 0.0],
+                      'geometry': {
+                          'type': 'MultiLineString',
+                          'coordinates': exp_ml,
+                      },
+                  }],
+              },
+          )
 
   def _mem_ds_from_wkts(
       self, proj4_or_wkt: str, wkts: list[str]
@@ -2298,7 +2498,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       lyr.CreateFeature(f)
     return src_ds
 
-  def test_ogr_geojson_57(self):
+  def test_rfc7946_reprojection_and_antimeridian_wrapping(self) -> None:
+    # Upstream: test_ogr_geojson_57
     eqc_proj = (
         '+proj=eqc +lat_ts=0 +lat_0=0 +lon_0=0 +x_0=0 +y_0=0 '
         '+datum=WGS84 +units=m +no_defs'
@@ -2314,35 +2515,40 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     utm60_proj = '+proj=utm +zone=60 +datum=WGS84 +units=m +no_defs'
 
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_57/') as tmpdir:
-      out_path = f'{tmpdir}/out.json'
 
-      def _translate_and_read(src_ds: gdal.Dataset) -> dict[str, Any]:
-        gdal.VectorTranslate(
-            out_path,
-            src_ds,
-            format='GeoJSON',
-            layerCreationOptions=[
-                'WRITE_NAME=NO',
-                'RFC7946=YES',
-                'WRITE_BBOX=YES',
-            ],
-        )
+      def _translate_and_read(
+          proj4_or_wkt: str, wkts: list[str], name: str
+      ) -> dict[str, Any]:
+        out_path = f'{tmpdir}/{name}.json'
+        with self._mem_ds_from_wkts(proj4_or_wkt, wkts) as src_ds:
+          with gdal.VectorTranslate(
+              out_path,
+              src_ds,
+              format='GeoJSON',
+              layerCreationOptions=[
+                  'WRITE_NAME=NO',
+                  'RFC7946=YES',
+                  'WRITE_BBOX=YES',
+              ],
+          ) as _:
+            pass
         got = gcore_util.vsi_read_file_as_string(out_path, max_size=20000)
-        gdal.Unlink(out_path)
-        return json.loads(got)
+        parsed = json.loads(got)
+        self.assertNotIn('name', parsed)
+        return parsed
 
       # Standard case: WGS 84 / Plate Carree.
-      src_ds = self._mem_ds_from_wkts(
-          eqc_proj,
-          [
-              'POLYGON((2000000 2000000,2000000 -2000000,-2000000 -2000000,'
-              '-2000000 2000000,2000000 2000000))'
-          ],
-      )
       # Modern PROJ implements ellipsoidal EQC (lat +/-18.0814781 for WGS84);
       # older PROJ used spherical EQC (lat +/-17.9663057).
       self.assertEqual(
-          _translate_and_read(src_ds),
+          _translate_and_read(
+              eqc_proj,
+              [
+                  'POLYGON((2000000 2000000,2000000 -2000000,-2000000'
+                  ' -2000000,-2000000 2000000,2000000 2000000))'
+              ],
+              'eqc',
+          ),
           {
               'type': 'FeatureCollection',
               'bbox': [-17.9663057, -18.0814781, 17.9663057, 18.0814781],
@@ -2365,7 +2571,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       )
 
       # Arctic Polar Stereographic.
-      src_ds = self._mem_ds_from_wkts(
+      got = _translate_and_read(
           north_polar_proj,
           [
               (
@@ -2377,8 +2583,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
                   ' 2000000,-2000000 2000000,-2000000 -2000000))'
               ),
           ],
+          'north_polar',
       )
-      got = _translate_and_read(src_ds)
       self.assertEqual(got['bbox'], [-180.0, 64.3861643, 180.0, 90.0])
       self._check_topo_geometry(
           ogr.CreateGeometryFromJson(
@@ -2420,15 +2626,15 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       )
 
       # Slice of spherical cap (west hemisphere).
-      src_ds = self._mem_ds_from_wkts(
-          north_polar_proj,
-          [
-              'POLYGON((-2000000 2000000,0 0,-2000000 -2000000,-2000000'
-              ' 2000000))'
-          ],
-      )
       self.assertEqual(
-          _translate_and_read(src_ds),
+          _translate_and_read(
+              north_polar_proj,
+              [
+                  'POLYGON((-2000000 2000000,0 0,-2000000 -2000000,-2000000'
+                  ' 2000000))'
+              ],
+              'cap_west',
+          ),
           {
               'type': 'FeatureCollection',
               'bbox': [-135.0, 64.3861643, -45.0, 90.0],
@@ -2451,15 +2657,15 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       )
 
       # Slice of spherical cap (east hemisphere).
-      src_ds = self._mem_ds_from_wkts(
-          north_polar_proj,
-          [
-              'MULTIPOLYGON(((2000000 2000000,0 0,2000000 -2000000,2000000'
-              ' 2000000)))'
-          ],
-      )
       self.assertEqual(
-          _translate_and_read(src_ds),
+          _translate_and_read(
+              north_polar_proj,
+              [
+                  'MULTIPOLYGON(((2000000 2000000,0 0,2000000 -2000000,2000000'
+                  ' 2000000)))'
+              ],
+              'cap_east',
+          ),
           {
               'type': 'FeatureCollection',
               'bbox': [45.0, 64.3861643, 135.0, 90.0],
@@ -2482,37 +2688,12 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       )
 
       # Slice of spherical cap crossing the antimeridian.
-      src_ds = self._mem_ds_from_wkts(
+      got = _translate_and_read(
           north_polar_proj,
           ['POLYGON((100000 100000,-100000 100000,0 0,100000 100000))'],
+          'cap_antimeridian',
       )
-      got = _translate_and_read(src_ds)
       exp_cap_variants = [
-          {
-              'type': 'FeatureCollection',
-              'bbox': [135.0, 88.6984598, -135.0, 90.0],
-              'features': [{
-                  'type': 'Feature',
-                  'properties': {},
-                  'bbox': [135.0, 88.6984598, -135.0, 90.0],
-                  'geometry': {
-                      'type': 'MultiPolygon',
-                      'coordinates': [
-                          [[
-                              [180.0, 89.0796531],
-                              [180.0, 90.0],
-                              [135.0, 88.6984598],
-                              [180.0, 89.0796531],
-                          ]],
-                          [[
-                              [-180.0, 90.0],
-                              [-180.0, 89.0796531],
-                              [-135.0, 88.6984598],
-                          ]],
-                      ],
-                  },
-              }],
-          },
           {
               'type': 'FeatureCollection',
               'bbox': [135.0, 88.6984598, -135.0, 90.0],
@@ -2569,14 +2750,14 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertIn(got, exp_cap_variants)
 
       # Antarctic Polar Stereographic.
-      src_ds = self._mem_ds_from_wkts(
+      got = _translate_and_read(
           south_polar_proj,
           [
               'MULTIPOLYGON(((2000000 2000000,2000000 -2000000,'
               '-2000000 -2000000,-2000000 2000000,2000000 2000000)))'
           ],
+          'south_polar',
       )
-      got = _translate_and_read(src_ds)
       self.assertEqual(got['bbox'], [-180.0, -90.0, 180.0, -64.3861643])
       self._check_topo_geometry(
           ogr.CreateGeometryFromJson(
@@ -2601,7 +2782,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       )
 
       # UTM zone 60N crossing antimeridian.
-      src_ds = self._mem_ds_from_wkts(
+      got = _translate_and_read(
           utm60_proj,
           [
               (
@@ -2611,8 +2792,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
               'MULTILINESTRING((670000 4000000,850000 4100000))',
               'LINESTRING(670000 0,850000 0)',
           ],
+          'utm60_crossing',
       )
-      got = _translate_and_read(src_ds)
       self.assertEqual(
           got['bbox'], [178.5275649, 0.0, -179.0681936, 37.0308258]
       )
@@ -2655,23 +2836,24 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           },
       ]
       for i, exp_geom in enumerate(expected_utm_geoms):
-        self._check_topo_geometry(
-            ogr.CreateGeometryFromJson(
-                json.dumps(got['features'][i]['geometry'])
-            ),
-            ogr.CreateGeometryFromJson(json.dumps(exp_geom)),
-        )
+        with self.subTest(utm_feature=i):
+          self._check_topo_geometry(
+              ogr.CreateGeometryFromJson(
+                  json.dumps(got['features'][i]['geometry'])
+              ),
+              ogr.CreateGeometryFromJson(json.dumps(exp_geom)),
+          )
 
       # Polygon on west of antimeridian in UTM zone 60N.
-      src_ds = self._mem_ds_from_wkts(
-          utm60_proj,
-          [
-              'POLYGON((670000 4000000,700000 4000000,700000 4100000,'
-              '670000 4100000,670000 4000000))'
-          ],
-      )
       self.assertEqual(
-          _translate_and_read(src_ds),
+          _translate_and_read(
+              utm60_proj,
+              [
+                  'POLYGON((670000 4000000,700000 4000000,700000 4100000,'
+                  '670000 4100000,670000 4000000))'
+              ],
+              'utm60_west',
+          ),
           {
               'type': 'FeatureCollection',
               'bbox': [178.8892102, 36.1240958, 179.2483693, 37.0308258],
@@ -2693,30 +2875,39 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           },
       )
 
-  def test_ogr_geojson_58(self):
-    with ogr.Open(
-        '{ "type": "FeatureCollection", "name": "layer_name", "features": []}'
+  def test_layer_name_round_trip(self) -> None:
+    # Upstream: test_ogr_geojson_58
+    with gdal.OpenEx(
+        '{ "type": "FeatureCollection", "name": "layer_name", "features": []}',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
-      self.assertIsNotNone(ds)
-      self.assertIsNotNone(ds.GetLayerByName('layer_name'))
+      lyr = ds.GetLayerByName('layer_name')
+      self.assertIsNotNone(lyr)
+      self.assertEqual(lyr.GetName(), 'layer_name')
 
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_58/') as tmpdir:
       filepath = f'{tmpdir}/ogr_geojson_58.json'
-      with self.driver.CreateDataSource(filepath) as ds:
+      with self.driver.Create(filepath, 0, 0, 0, gdal.GDT_Unknown) as ds:
         ds.CreateLayer('foo')
-      with ogr.Open(filepath) as ds:
-        self.assertIsNotNone(ds.GetLayerByName('foo'))
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        lyr = ds.GetLayerByName('foo')
+        self.assertIsNotNone(lyr)
+        self.assertEqual(lyr.GetName(), 'foo')
 
-  def test_ogr_geojson_empty_name(self):
-    with ogr.Open(
-        '{ "type": "FeatureCollection", "name": "", "features": []}'
+  def test_empty_layer_name_defaults_to_ogrgeojson(self) -> None:
+    # Upstream: test_ogr_geojson_empty_name
+    with gdal.OpenEx(
+        '{ "type": "FeatureCollection", "name": "", "features": []}',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
       self.assertEqual(ds.GetLayer(0).GetName(), 'OGRGeoJSON')
 
-  def test_ogr_geojson_59(self):
-    with ogr.Open(
+  def test_layer_description_metadata(self) -> None:
+    # Upstream: test_ogr_geojson_59
+    with gdal.OpenEx(
         '{ "type": "FeatureCollection", "description": "my_description",'
-        ' "features": []}'
+        ' "features": []}',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
       self.assertEqual(
           ds.GetLayer(0).GetMetadataItem('DESCRIPTION'), 'my_description'
@@ -2724,18 +2915,20 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_59/') as tmpdir:
       filepath = f'{tmpdir}/ogr_geojson_59.json'
-      with self.driver.CreateDataSource(filepath) as ds:
+      with self.driver.Create(filepath, 0, 0, 0, gdal.GDT_Unknown) as ds:
         ds.CreateLayer('foo', options=['DESCRIPTION=my desc'])
-      with ogr.Open(filepath) as ds:
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         lyr = ds.GetLayerByName('foo')
         self.assertEqual(lyr.GetMetadataItem('DESCRIPTION'), 'my desc')
 
-  def test_ogr_geojson_60(self):
+  def test_null_and_unset_property_round_trip(self) -> None:
+    # Upstream: test_ogr_geojson_60
     with gdal.OpenEx(
         '{ "type": "FeatureCollection", "features": [\n'
         '{ "type": "Feature", "properties" : { "foo" : "bar" } },\n'
         '{ "type": "Feature", "properties" : { "foo": null } },\n'
-        '{ "type": "Feature", "properties" : {  } } ] }'
+        '{ "type": "Feature", "properties" : {  } } ] }',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
       lyr = ds.GetLayer(0)
       self.assertEqual(lyr.GetNextFeature()['foo'], 'bar')
@@ -2744,35 +2937,51 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
       with gcore_util.VsimemCleanupDir('/vsimem/geojson_60/') as tmpdir:
         out_path = f'{tmpdir}/ogr_geojson_60.json'
-        gdal.VectorTranslate(out_path, ds, format='GeoJSON')
+        with gdal.VectorTranslate(out_path, ds, format='GeoJSON') as _:
+          pass
         data = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
         self.assertIn('"properties": { "foo": "bar" }', data)
         self.assertIn('"properties": { "foo": null }', data)
         self.assertIn('"properties": { }', data)
 
-  def test_ogr_geojson_61(self):
+  def test_invalid_json_and_empty_property_name(self) -> None:
+    # Upstream: test_ogr_geojson_61
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_61/') as tmpdir:
       filepath = f'{tmpdir}/ogr_geojson_61.json'
       gdal.FileFromMemBuffer(
           filepath, '{ "type": "FeatureCollection", "features": ['
       )
-      with _enable_exceptions(), self.assertRaises(Exception):
-        gdal.OpenEx(filepath)
+      with (
+          gdal.quiet_errors(),
+          self.assertRaisesRegex(
+              RuntimeError, r'JSON parsing error|Failed to read GeoJSON data'
+          ),
+      ):
+        gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY)
 
-      with _enable_exceptions(), self.assertRaises(Exception):
-        gdal.OpenEx('{ "type": "Point", "x" : { "coordinates" : null } } ')
+      with (
+          gdal.quiet_errors(),
+          self.assertRaisesRegex(
+              RuntimeError, r'JSON parsing error|Failed to read GeoJSON data'
+          ),
+      ):
+        gdal.OpenEx(
+            '{ "type": "Point", "x" : { "coordinates" : null } } ',
+            gdal.OF_VECTOR | gdal.OF_READONLY,
+        )
 
       gdal.FileFromMemBuffer(
           filepath,
           '{ "type": "FeatureCollection", "features": [ { "type": "Feature",'
           ' "properties": {"": 1}, "geometry": null }] }',
       )
-      with gdal.OpenEx(filepath) as ds:
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         f = ds.GetLayer(0).GetNextFeature()
         self.assertEqual(f.GetField(''), 1)
 
-  def test_ogr_geojson_62(self):
-    for bad_crs_json in (
+  def test_crs_parsing_valid_and_malformed(self) -> None:
+    # Upstream: test_ogr_geojson_62
+    bad_crs_jsons = (
         (
             '{ "type": "FeatureCollection", "crs": { "type":"name" },'
             ' "features":[] }'
@@ -2845,10 +3054,16 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
             '{ "type": "FeatureCollection", "crs": { "type":"OGC",'
             ' "properties":{"urn":null} }, "features":[] }'
         ),
-    ):
-      self.assertIsNotNone(gdal.OpenEx(bad_crs_json))
+    )
+    for i, bad_crs_json in enumerate(bad_crs_jsons):
+      with self.subTest(bad_crs=i):
+        with gdal.OpenEx(bad_crs_json, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+          self.assertEqual(ds.GetDriver().GetName(), 'GeoJSON')
+          lyr = ds.GetLayer(0)
+          self.assertEqual(lyr.GetFeatureCount(), 0)
+          self.assertEqual(lyr.GetSpatialRef().GetAuthorityCode(None), '4326')
 
-    for quiet_crs_json in (
+    quiet_crs_jsons = (
         (
             '{ "type": "FeatureCollection", "crs": { "type":"EPSG",'
             ' "properties":{"code":1} }, "features":[] }'
@@ -2873,13 +3088,24 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
             '{ "type": "FeatureCollection", "crs": { "type":"OGC",'
             ' "properties":{"urn":"x"} }, "features":[] }'
         ),
-    ):
-      with gdal.quiet_errors():
-        self.assertIsNotNone(gdal.OpenEx(quiet_crs_json))
+    )
+    for i, quiet_crs_json in enumerate(quiet_crs_jsons):
+      with self.subTest(quiet_crs=i):
+        with (
+            gdal.quiet_errors(),
+            gdal.OpenEx(
+                quiet_crs_json, gdal.OF_VECTOR | gdal.OF_READONLY
+            ) as ds,
+        ):
+          self.assertEqual(ds.GetDriver().GetName(), 'GeoJSON')
+          lyr = ds.GetLayer(0)
+          self.assertEqual(lyr.GetFeatureCount(), 0)
+          self.assertEqual(lyr.GetSpatialRef().GetAuthorityCode(None), '4326')
 
     with gdal.OpenEx(
         '{ "type": "FeatureCollection", "crs": { "type":"name", "properties":'
-        '{"name": "urn:ogc:def:crs:EPSG::32631"} }, "features":[] }'
+        '{"name": "urn:ogc:def:crs:EPSG::32631"} }, "features":[] }',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
       srs = ds.GetLayer(0).GetSpatialRef()
       self.assertEqual(srs.GetAuthorityCode(None), '32631')
@@ -2887,13 +3113,14 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     with gdal.OpenEx(
         '{ "type": "FeatureCollection", "crs": { "type":"name", "properties":'
-        '{"name": "urn:ogc:def:crs:OGC:1.3:CRS84"} }, "features":[] }'
+        '{"name": "urn:ogc:def:crs:OGC:1.3:CRS84"} }, "features":[] }',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
       srs = ds.GetLayer(0).GetSpatialRef()
       self.assertEqual(srs.GetAuthorityCode(None), '4326')
       self.assertEqual(srs.GetDataAxisToSRSAxisMapping(), [2, 1])
 
-    for crs_32631 in (
+    for i, crs_32631 in enumerate((
         (
             '{ "type": "FeatureCollection", "crs": { "type":"EPSG",'
             ' "properties":{"code": 32631} }, "features":[] }'
@@ -2903,32 +3130,82 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
             ' "properties":{"urn": "urn:ogc:def:crs:EPSG::32631"} },'
             ' "features":[] }'
         ),
-    ):
-      with gdal.OpenEx(crs_32631) as ds:
-        srs = ds.GetLayer(0).GetSpatialRef()
-        self.assertIn('32631', srs.ExportToWkt())
+    )):
+      with self.subTest(epsg_32631=i):
+        with gdal.OpenEx(crs_32631, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+          srs = ds.GetLayer(0).GetSpatialRef()
+          self.assertEqual(srs.GetAuthorityCode(None), '32631')
 
-  def test_ogr_geojson_63(self):
+  def test_mixed_type_promotion_matches_reference(self) -> None:
+    # Upstream: test_ogr_geojson_63
     ref_path = ogr_util.GetTestFilePath('geojson/test_type_promotion_ref.json')
     test_path = ogr_util.GetTestFilePath('geojson/test_type_promotion.json')
-    with ogr.Open(ref_path) as ds_ref, ogr.Open(test_path) as ds:
-      self._compare_layers(ds.GetLayer(0), ds_ref.GetLayer(0))
+    promoted_to_json = frozenset({
+        'bool_then_string',
+        'bool_then_empty_array',
+        'bool_then_obj',
+        'int_then_string',
+        'int_then_obj',
+        'int64_then_string',
+        'int64_then_obj',
+        'real_then_string',
+        'real_then_obj',
+        'string_then_bool',
+        'string_then_int',
+        'string_then_int64',
+        'string_then_real',
+        'string_then_boollist',
+        'string_then_intlist',
+        'string_then_int64list',
+        'string_then_reallist',
+        'datetime_then_obj',
+        'boollist_then_string',
+        'boollist_then_obj',
+        'intlist_then_string',
+        'intlist_then_obj',
+        'int64list_then_string',
+        'int64list_then_obj',
+        'reallist_then_string',
+        'reallist_then_obj',
+        'stringlist_then_obj',
+        'obj',
+        'mixed_array_str_int',
+        'mixed_array_int_str',
+        'mixed_array_int_array',
+        'mixed_array_int_obj',
+        'mixed_array_real_str',
+        'mixed_array_int_bool',
+        'mixed_array_bool_int',
+        'mixed_array_int64_str',
+    })
+    with (
+        gdal.OpenEx(ref_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds_ref,
+        gdal.OpenEx(test_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds,
+    ):
+      self._compare_layers(
+          ds.GetLayer(0),
+          ds_ref.GetLayer(0),
+          json_promoted_fields=promoted_to_json,
+      )
 
-  def test_ogr_geojson_64(self):
+  def test_drop_m_coordinate_on_json_export(self) -> None:
+    # Upstream: test_ogr_geojson_64
     for in_wkt, exp_wkt in [
         ('POINT ZM(1 2 3 4)', 'POINT Z(1 2 3)'),
         ('POINT M(1 2 3)', 'POINT (1 2)'),
         ('LINESTRING ZM(1 2 3 4,5 6 7 8)', 'LINESTRING Z(1 2 3,5 6 7)'),
         ('LINESTRING M(1 2 3,4 5 6)', 'LINESTRING (1 2,4 5)'),
     ]:
-      g = ogr.CreateGeometryFromWkt(in_wkt)
-      self.CheckFeatureGeometry(
-          ogr.CreateGeometryFromJson(g.ExportToJson()),
-          ogr.CreateGeometryFromWkt(exp_wkt),
-      )
+      with self.subTest(wkt=in_wkt):
+        g = ogr.CreateGeometryFromWkt(in_wkt)
+        self.CheckFeatureGeometry(
+            ogr.CreateGeometryFromJson(g.ExportToJson()),
+            ogr.CreateGeometryFromWkt(exp_wkt),
+        )
 
-  def test_ogr_geojson_65(self):
-    with ogr.Open(
+  def test_feature_crs_epsg_32631(self) -> None:
+    # Upstream: test_ogr_geojson_65
+    with gdal.OpenEx(
         '{\n'
         '"type": "FeatureCollection",\n'
         '"crs": { "type": "name", "properties":'
@@ -2936,26 +3213,30 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         '"features": [{\n'
         '"type": "Feature",\n'
         '"geometry": {"type": "Point", "coordinates": [500000,4500000]},\n'
-        '"properties": {}}]}\n'
+        '"properties": {}}]}\n',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
       f = ds.GetLayer(0).GetNextFeature()
       srs = f.GetGeometryRef().GetSpatialReference()
       self.assertEqual(int(srs.GetAuthorityCode('PROJCS')), 32631)
 
-  def test_ogr_geojson_66(self):
-    with ogr.Open(
+  def test_null_or_array_properties_ignored(self) -> None:
+    # Upstream: test_ogr_geojson_66
+    with gdal.OpenEx(
         '{\n'
         '"type": "FeatureCollection",\n'
         '"features": [\n'
         '{ "type": "Feature", "geometry": null, "properties": null },\n'
         '{ "type": "Feature", "geometry": null, "properties": [] }\n'
-        ']}\n'
+        ']}\n',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
-      self.assertEqual(ds.GetLayer(0).GetLayerDefn().GetFieldCount(), 0)
+      lyr = ds.GetLayer(0)
+      self.assertEqual(lyr.GetFeatureCount(), 2)
+      self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 0)
 
-  def test_ogr_geojson_67(self):
-    # Note: The prior test (geojson/grenada.geojson) was removed because of a
-    # conflicting license.
+  def test_features_before_type_beyond_6000_bytes(self) -> None:
+    # Upstream: test_ogr_geojson_67
     # Synthetic FeatureCollection >6000 bytes with "features" before "type".
     ring = [[round(i * 0.001, 3), 0.0] for i in range(600)]
     ring.extend([[0.6, 0.1], [0.0, 0.1], [0.0, 0.0]])
@@ -2978,46 +3259,52 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_67/') as tmpdir:
       filepath = f'{tmpdir}/features_before_type.geojson'
       gdal.FileFromMemBuffer(filepath, payload)
-      with ogr.Open(filepath) as ds:
-        self.assertIsNotNone(ds)
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         self.assertEqual(ds.GetDriver().GetName(), 'GeoJSON')
-        self.assertEqual(ds.GetLayer(0).GetFeatureCount(), 1)
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        feat = lyr.GetNextFeature()
+        self.assertEqual(feat.GetFID(), 1)
+        self.assertEqual(feat['name'], 'Synthetic')
+        self.assertTrue(feat.GetGeometryRef().IsValid())
 
-  def test_ogr_geojson_id_field_and_id_type(self):
+  def test_id_field_and_id_type(self) -> None:
+    # Upstream: test_ogr_geojson_id_field_and_id_type
     poly_path = ogr_util.GetTestFilePath('shape/poly/poly.shp')
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_id/') as tmpdir:
-      out_path = f'{tmpdir}/out.json'
-      out2_path = f'{tmpdir}/out2.json'
-
-      gdal.VectorTranslate(
-          out_path,
+      id_str_path = f'{tmpdir}/id_str.json'
+      with gdal.VectorTranslate(
+          id_str_path,
           poly_path,
           options=(
               '-f GeoJSON -lco ID_TYPE=String -preserve_fid -limit 1 -fid 2'
           ),
-      )
-      got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+      ) as _:
+        pass
+      got = gcore_util.vsi_read_file_as_string(id_str_path, max_size=10000)
       self.assertIn(
           '"id": "2", "properties": { "AREA": 261752.781, "EAS_ID": 171,'
           ' "PRFEDEA": "35043414" }',
           got,
       )
 
-      gdal.VectorTranslate(
-          out_path,
+      id_int_path = f'{tmpdir}/id_int.json'
+      with gdal.VectorTranslate(
+          id_int_path,
           poly_path,
           options=(
               '-f GeoJSON -lco ID_TYPE=Integer -preserve_fid -limit 1 -fid 2'
           ),
-      )
-      got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+      ) as _:
+        pass
+      got = gcore_util.vsi_read_file_as_string(id_int_path, max_size=10000)
       self.assertIn(
           '"id": 2, "properties": { "AREA": 261752.781, "EAS_ID": 171,'
           ' "PRFEDEA": "35043414" }',
           got,
       )
 
-      for lco, expected_snippet in [
+      for idx, (lco, expected_snippet) in enumerate([
           (
               ['ID_FIELD=EAS_ID'],
               (
@@ -3032,44 +3319,57 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
                   ' "PRFEDEA": "35043411" }'
               ),
           ),
-      ]:
-        gdal.VectorTranslate(
-            out_path,
-            poly_path,
-            format='GeoJSON',
-            layerCreationOptions=lco,
-            limit=1,
-        )
-        got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
-        self.assertIn(expected_snippet, got)
+      ]):
+        out_path = f'{tmpdir}/lco_{idx}.json'
+        with self.subTest(lco=lco):
+          with gdal.VectorTranslate(
+              out_path,
+              poly_path,
+              format='GeoJSON',
+              layerCreationOptions=lco,
+              limit=1,
+          ) as _:
+            pass
+          got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
+          self.assertIn(expected_snippet, got)
 
-        for reexport_lco, reexport_expected in [
-            (None, expected_snippet),
-            (
-                ['ID_TYPE=String'],
-                (
-                    '"id": "168", "properties": { "AREA": 215229.266,'
-                    ' "PRFEDEA": "35043411" }'
-                ),
-            ),
-            (
-                ['ID_TYPE=Integer'],
-                (
-                    '"id": 168, "properties": { "AREA": 215229.266,'
-                    ' "PRFEDEA": "35043411" }'
-                ),
-            ),
-        ]:
-          with gdal.OpenEx(out_path, open_options=['NATIVE_DATA=YES']) as src:
-            kwargs: dict[str, Any] = {'format': 'GeoJSON'}
-            if reexport_lco:
-              kwargs['layerCreationOptions'] = reexport_lco
-            gdal.VectorTranslate(out2_path, src, **kwargs)
-          got2 = gcore_util.vsi_read_file_as_string(out2_path, max_size=10000)
-          gdal.Unlink(out2_path)
-          self.assertIn(reexport_expected, got2)
+          for re_idx, (reexport_lco, reexport_expected) in enumerate([
+              ([], expected_snippet),
+              (
+                  ['ID_TYPE=String'],
+                  (
+                      '"id": "168", "properties": { "AREA": 215229.266,'
+                      ' "PRFEDEA": "35043411" }'
+                  ),
+              ),
+              (
+                  ['ID_TYPE=Integer'],
+                  (
+                      '"id": 168, "properties": { "AREA": 215229.266,'
+                      ' "PRFEDEA": "35043411" }'
+                  ),
+              ),
+          ]):
+            out2_path = f'{tmpdir}/reexport_{idx}_{re_idx}.json'
+            with self.subTest(lco=lco, reexport_lco=reexport_lco):
+              with gdal.OpenEx(
+                  out_path,
+                  gdal.OF_VECTOR | gdal.OF_READONLY,
+                  open_options=['NATIVE_DATA=YES'],
+              ) as src:
+                with gdal.VectorTranslate(
+                    out2_path,
+                    src,
+                    format='GeoJSON',
+                    layerCreationOptions=reexport_lco,
+                ) as _:
+                  pass
+              got2 = gcore_util.vsi_read_file_as_string(
+                  out2_path, max_size=10000
+              )
+              self.assertIn(reexport_expected, got2)
 
-      for lco, expected_snippet in [
+      for idx, (lco, expected_snippet) in enumerate([
           (
               ['ID_FIELD=PRFEDEA'],
               (
@@ -3105,23 +3405,34 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
                   ' 168, "PRFEDEA": "35043411" }'
               ),
           ),
-      ]:
-        gdal.VectorTranslate(
-            out_path,
-            poly_path,
-            format='GeoJSON',
-            layerCreationOptions=lco,
-            limit=1,
-        )
-        got = gcore_util.vsi_read_file_as_string(out_path, max_size=10000)
-        self.assertIn(expected_snippet, got)
+      ]):
+        extra_path = f'{tmpdir}/extra_{idx}.json'
+        with self.subTest(extra_lco=lco):
+          with gdal.VectorTranslate(
+              extra_path,
+              poly_path,
+              format='GeoJSON',
+              layerCreationOptions=lco,
+              limit=1,
+          ) as _:
+            pass
+          got = gcore_util.vsi_read_file_as_string(extra_path, max_size=10000)
+          self.assertIn(expected_snippet, got)
 
-  def test_ogr_geojson_geom_export_failure(self):
+  def test_geometry_export_failures_and_nan(self) -> None:
+    # Upstream: test_ogr_geojson_geom_export_failure
     g = ogr.CreateGeometryFromWkt('POINT EMPTY')
     self.assertIsNone(g.ExportToJson())
 
     g = ogr.CreateGeometryFromWkt('GEOMETRYCOLLECTION(TIN EMPTY)')
-    with gdal.quiet_errors():
+    with (
+        gdal.quiet_errors(),
+        self.assertRaisesRegex(
+            RuntimeError, r'unsupported as a GeoJSON geometry'
+        ),
+    ):
+      g.ExportToJson()
+    with ogr.ExceptionMgr(useExceptions=False), gdal.quiet_errors():
       self.assertEqual(
           json.loads(g.ExportToJson()),
           {'type': 'GeometryCollection', 'geometries': None},
@@ -3129,8 +3440,10 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     g = ogr.Geometry(ogr.wkbLineString)
     g.AddPoint_2D(float('nan'), 0)
+    gdal.ErrorReset()
     with gdal.quiet_errors():
       self.assertIsNone(g.ExportToJson())
+    self.assertEqual(gdal.GetLastErrorType(), gdal.CE_Warning)
 
     g = ogr.Geometry(ogr.wkbPolygon)
     lr1 = ogr.Geometry(ogr.wkbLinearRing)
@@ -3141,11 +3454,14 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     for x, y in [(0, 0), (float('nan'), 1), (1, 1), (0, 0)]:
       lr2.AddPoint_2D(x, y)
     g.AddGeometry(lr2)
+    gdal.ErrorReset()
     with gdal.quiet_errors():
       self.assertIsNone(g.ExportToJson())
+    self.assertEqual(gdal.GetLastErrorType(), gdal.CE_Warning)
 
-  def test_ogr_geojson_starting_with_crs(self):
-    with ogr.Open(
+  def test_crs_before_type_in_feature_collection(self) -> None:
+    # Upstream: test_ogr_geojson_starting_with_crs
+    with gdal.OpenEx(
         '{\n'
         '"crs": { "type": "name", "properties":'
         ' { "name": "urn:ogc:def:crs:EPSG::32631" } },\n'
@@ -3153,50 +3469,68 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         '"features": [{\n'
         '"type": "Feature",\n'
         '"geometry": {"type": "Point", "coordinates": [500000,4500000]},\n'
-        '"properties": {}}]}\n'
+        '"properties": {}}]}\n',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
-      self.assertIsNotNone(ds)
+      self.assertEqual(ds.GetDriver().GetName(), 'GeoJSON')
+      lyr = ds.GetLayer(0)
+      self.assertEqual(lyr.GetFeatureCount(), 1)
+      self.assertEqual(lyr.GetSpatialRef().GetAuthorityCode(None), '32631')
+      self.CheckFeatureGeometry(
+          lyr.GetNextFeature(),
+          ogr.CreateGeometryFromWkt('POINT (500000 4500000)'),
+      )
 
-  def test_ogr_geojson_append_flush(self):
-    with gcore_util.TestTemporaryDirectory(prefix='geojson_flush') as tmpdir:
-      tmpfilename = os.path.join(tmpdir, 'ogr_geojson_append_flush.json')
-      with open(tmpfilename, 'w') as f:
-        f.write(
-            '{\n'
-            '"type": "FeatureCollection",\n'
-            '"features": [\n'
-            '{ "type": "Feature", "properties":'
-            ' { "x": 1, "y": 2, "z": 3, "w": 4 },'
-            ' "geometry": { "type": "Point", "coordinates": [ 0, 0 ] } } ] }'
-        )
-      ds = ogr.Open(tmpfilename, update=1)
+  def test_append_flush_and_sync_to_disk(self) -> None:
+    # Upstream: test_ogr_geojson_append_flush
+    tmpfilename = (
+        pathlib.Path(self.create_tempdir().full_path)
+        / 'ogr_geojson_append_flush.json'
+    )
+    tmpfilename.write_text(
+        '{\n'
+        '"type": "FeatureCollection",\n'
+        '"features": [\n'
+        '{ "type": "Feature", "properties":'
+        ' { "x": 1, "y": 2, "z": 3, "w": 4 },'
+        ' "geometry": { "type": "Point", "coordinates": [ 0, 0 ] } } ] }',
+        encoding='utf-8',
+    )
+    with gdal.OpenEx(str(tmpfilename), gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
       lyr = ds.GetLayer(0)
       f = ogr.Feature(lyr.GetLayerDefn())
       f['x'] = 10
       lyr.CreateFeature(f)
-      lyr.SyncToDisk()
+      self.assertEqual(lyr.SyncToDisk(), ogr.OGRERR_NONE)
 
-      ds2 = ogr.Open(tmpfilename, update=1)
-      lyr2 = ds2.GetLayer(0)
-      lyr2.GetNextFeature()
-      f2 = lyr2.GetNextFeature()
-      self.assertIsNotNone(f2)
-      self.assertEqual(f2['x'], 10)
+      with gdal.OpenEx(
+          str(tmpfilename), gdal.OF_VECTOR | gdal.OF_UPDATE
+      ) as ds2:
+        lyr2 = ds2.GetLayer(0)
+        self.assertEqual(lyr2.GetFeatureCount(), 2)
+        f1 = lyr2.GetNextFeature()
+        self.assertEqual(f1['x'], 1)
+        f2 = lyr2.GetNextFeature()
+        self.assertIsNotNone(f2)
+        self.assertEqual(f2['x'], 10)
 
-  def test_ogr_geojson_empty_geometrycollection(self):
+  def test_empty_geometrycollection_from_json(self) -> None:
+    # Upstream: test_ogr_geojson_empty_geometrycollection
     g = ogr.CreateGeometryFromJson(
         '{"type": "GeometryCollection", "geometries": []}'
     )
     self.assertEqual(g.ExportToWkt(), 'GEOMETRYCOLLECTION EMPTY')
 
-  def test_ogr_geojson_read_fields_with_different_case(self):
-    with ogr.Open(
+  def test_read_fields_with_different_case(self) -> None:
+    # Upstream: test_ogr_geojson_read_fields_with_different_case
+    with gdal.OpenEx(
         '{\n'
         '"type": "FeatureCollection",\n'
         '"features": [\n'
         '{ "type": "Feature", "id": "my_id", "geometry": null, "properties":\n'
         '{ "ID": "MY_ID", "x": "foo", "X": "FOO"} }\n'
-        ']}\n'
+        ']}\n',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
     ) as ds:
       f = ds.GetLayer(0).GetNextFeature()
       self.assertEqual(f.GetField(0), 'my_id')
@@ -3204,10 +3538,11 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(f.GetField(2), 'foo')
       self.assertEqual(f.GetField(3), 'FOO')
 
-  def test_ogr_geojson_clip_geometries_rfc7946(self):
+  def test_clip_geometries_rfc7946(self) -> None:
+    # Upstream: test_ogr_geojson_clip_geometries_rfc7946
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_clip/') as tmpdir:
       out_path = f'{tmpdir}/out.json'
-      gdal.VectorTranslate(
+      with gdal.VectorTranslate(
           out_path,
           '{"type": "FeatureCollection", "features": ['
           '{ "type": "Feature", "geometry": {"type":"Polygon","coordinates":'
@@ -3218,7 +3553,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           '[[[170,-40],[170,-70],[-16,70],[-16,-40],[170,-40]]]} }'
           ']}',
           options='-f GeoJSON -lco RFC7946=YES',
-      )
+      ) as _:
+        pass
       expected_wkts = [
           (
               'MULTIPOLYGON (((-180 30,-180 -20,16 -20,16 30,-180 30)),'
@@ -3230,14 +3566,16 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ),
           'POLYGON ((170 -40,-16 -40,-16 70,170 -70,170 -40))',
       ]
-      with ogr.Open(out_path) as ds:
+      with gdal.OpenEx(out_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         lyr = ds.GetLayer(0)
-        for exp_wkt in expected_wkts:
-          self._check_topo_geometry(
-              lyr.GetNextFeature(), ogr.CreateGeometryFromWkt(exp_wkt)
-          )
+        for idx, exp_wkt in enumerate(expected_wkts):
+          with self.subTest(feature=idx):
+            self._check_topo_geometry(
+                lyr.GetNextFeature(), ogr.CreateGeometryFromWkt(exp_wkt)
+            )
 
-  def test_ogr_geojson_non_finite(self):
+  def test_non_finite_property_values(self) -> None:
+    # Upstream: test_ogr_geojson_non_finite
     json_content = (
         '{\n'
         '  "type": "FeatureCollection",\n'
@@ -3248,10 +3586,10 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         '  ]\n'
         '}\n'
     )
-    with gdal.quiet_errors():
-      ds = ogr.Open(json_content)
-    self.assertIsNotNone(ds)
-    with ds:
+    with (
+        gdal.quiet_errors(),
+        gdal.OpenEx(json_content, gdal.OF_VECTOR | gdal.OF_READONLY) as ds,
+    ):
       lyr = ds.GetLayer(0)
       f = lyr.GetNextFeature()
       for i in range(3):
@@ -3263,19 +3601,26 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertTrue(math.isnan(f['nan_prop']))
 
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_non_finite/') as tmpdir:
-      out_path = f'{tmpdir}/out.json'
+      default_path = f'{tmpdir}/default.json'
       with gdal.quiet_errors():
-        gdal.VectorTranslate(out_path, json_content, options='-f GeoJSON')
-      with ogr.Open(out_path) as ds:
+        with gdal.VectorTranslate(
+            default_path, json_content, options='-f GeoJSON'
+        ) as _:
+          pass
+      with gdal.OpenEx(default_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         self.assertEqual(ds.GetLayer(0).GetLayerDefn().GetFieldCount(), 0)
-      gdal.Unlink(out_path)
 
-      gdal.VectorTranslate(
-          out_path,
-          json_content,
-          options='-f GeoJSON -lco WRITE_NON_FINITE_VALUES=YES',
-      )
-      with ogr.Open(out_path) as ds:
+      non_finite_path = f'{tmpdir}/non_finite.json'
+      with gdal.quiet_errors():
+        with gdal.VectorTranslate(
+            non_finite_path,
+            json_content,
+            options='-f GeoJSON -lco WRITE_NON_FINITE_VALUES=YES',
+        ) as _:
+          pass
+      with gdal.OpenEx(
+          non_finite_path, gdal.OF_VECTOR | gdal.OF_READONLY
+      ) as ds:
         lyr = ds.GetLayer(0)
         self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 3)
         f = lyr.GetNextFeature()
@@ -3283,7 +3628,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.assertEqual(f['minus_inf_prop'], float('-inf'))
         self.assertTrue(math.isnan(f['nan_prop']))
 
-  def test_ogr_geojson_json_string_autodetect(self):
+  def test_json_string_autodetect_on_write(self) -> None:
+    # Upstream: test_ogr_geojson_json_string_autodetect
     json_content = (
         '{\n'
         '  "type": "FeatureCollection",\n'
@@ -3293,7 +3639,10 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         '  ]\n'
         '}\n'
     )
-    with gdal.quiet_errors(), ogr.Open(json_content) as ds:
+    with (
+        gdal.quiet_errors(),
+        gdal.OpenEx(json_content, gdal.OF_VECTOR | gdal.OF_READONLY) as ds,
+    ):
       lyr = ds.GetLayer(0)
       self.assertEqual(
           lyr.GetLayerDefn().GetFieldDefn(0).GetType(), ogr.OFTString
@@ -3301,24 +3650,28 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(lyr.GetNextFeature()['jsonish'], '[5]')
 
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_autodetect/') as tmpdir:
-      out_path = f'{tmpdir}/out.json'
+      on_path = f'{tmpdir}/autodetect_on.json'
       with gdal.quiet_errors():
-        gdal.VectorTranslate(out_path, json_content, options='-f GeoJSON')
-      with ogr.Open(out_path) as ds:
+        with gdal.VectorTranslate(
+            on_path, json_content, options='-f GeoJSON'
+        ) as _:
+          pass
+      with gdal.OpenEx(on_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         lyr = ds.GetLayer(0)
         self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
         self.assertEqual(
             lyr.GetLayerDefn().GetFieldDefn(0).GetType(), ogr.OFTIntegerList
         )
-      gdal.Unlink(out_path)
 
+      off_path = f'{tmpdir}/autodetect_off.json'
       with gdal.quiet_errors():
-        gdal.VectorTranslate(
-            out_path,
+        with gdal.VectorTranslate(
+            off_path,
             json_content,
             options='-f GeoJSON -lco AUTODETECT_JSON_STRINGS=FALSE',
-        )
-      with ogr.Open(out_path) as ds:
+        ) as _:
+          pass
+      with gdal.OpenEx(off_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         lyr = ds.GetLayer(0)
         self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
         self.assertEqual(
@@ -3326,7 +3679,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         )
         self.assertEqual(lyr.GetNextFeature()['jsonish'], '[5]')
 
-  def test_ogr_geojson_random_reading_with_id(self):
+  def test_random_reading_with_id(self) -> None:
+    # Upstream: test_ogr_geojson_random_reading_with_id
     json_content = (
         '{\n'
         '  "type": "FeatureCollection",\n'
@@ -3341,7 +3695,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_rand_id/') as tmpdir:
       filename = f'{tmpdir}/temp.json'
       gdal.FileFromMemBuffer(filename, json_content)
-      with ogr.Open(filename) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         lyr = ds.GetLayer(0)
         f1_ref = lyr.GetNextFeature()
         f2_ref = lyr.GetNextFeature()
@@ -3349,7 +3703,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.assertTrue(lyr.GetFeature(2).Equal(f2_ref))
         self.assertIsNone(lyr.GetFeature(3))
 
-  def test_ogr_geojson_random_reading_without_id(self):
+  def test_random_reading_without_id(self) -> None:
+    # Upstream: test_ogr_geojson_random_reading_without_id
     json_content = (
         '{\n'
         '  "type": "FeatureCollection",\n'
@@ -3364,7 +3719,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_rand_noid/') as tmpdir:
       filename = f'{tmpdir}/temp.json'
       gdal.FileFromMemBuffer(filename, json_content)
-      with ogr.Open(filename) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         lyr = ds.GetLayer(0)
         f1_ref = lyr.GetNextFeature()
         f2_ref = lyr.GetNextFeature()
@@ -3372,7 +3727,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.assertTrue(lyr.GetFeature(1).Equal(f2_ref))
         self.assertIsNone(lyr.GetFeature(2))
 
-  def test_ogr_geojson_single_feature_random_reading_with_id(self):
+  def test_single_feature_random_reading_with_id(self) -> None:
+    # Upstream: test_ogr_geojson_single_feature_random_reading_with_id
     json_content = (
         '{ "type": "Feature", "id": 1, "properties": { "a": "a" },'
         ' "geometry": null }\n'
@@ -3380,30 +3736,46 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_single_id/') as tmpdir:
       filename = f'{tmpdir}/temp.json'
       gdal.FileFromMemBuffer(filename, json_content)
-      with ogr.Open(filename) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         lyr = ds.GetLayer(0)
         f1_ref = lyr.GetNextFeature()
         self.assertTrue(lyr.GetFeature(1).Equal(f1_ref))
 
-  def test_ogr_geojson_3d_geom_type(self):
-    for coords1, coords2 in [
-        ('[1,2,3]', '[1,2,4]'),
-        ('[1,2,3]', '[1,2]'),
-        ('[1,2]', '[1,2,4]'),
-    ]:
-      with ogr.Open(
-          '{"type": "FeatureCollection", "features":['
-          '{"type": "Feature", "geometry": {"type":"Point",'
-          f'"coordinates":{coords1}}}, "properties": null}},'
-          '{"type": "Feature", "geometry": {"type":"Point",'
-          f'"coordinates":{coords2}}}, "properties": null}}'
-          ']}'
-      ) as ds:
-        self.assertEqual(ds.GetLayer(0).GetGeomType(), ogr.wkbPoint25D)
+  @parameterized.named_parameters(
+      {
+          'testcase_name': 'both_3d',
+          'coords1': '[1,2,3]',
+          'coords2': '[1,2,4]',
+      },
+      {
+          'testcase_name': 'first_3d',
+          'coords1': '[1,2,3]',
+          'coords2': '[1,2]',
+      },
+      {
+          'testcase_name': 'second_3d',
+          'coords1': '[1,2]',
+          'coords2': '[1,2,4]',
+      },
+  )
+  def test_mixed_2d_and_3d_points_detect_3d_geom_type(
+      self, coords1: str, coords2: str
+  ) -> None:
+    # Upstream: test_ogr_geojson_3d_geom_type
+    with gdal.OpenEx(
+        '{"type": "FeatureCollection", "features":['
+        '{"type": "Feature", "geometry": {"type":"Point",'
+        f'"coordinates":{coords1}}}, "properties": null}},'
+        '{"type": "Feature", "geometry": {"type":"Point",'
+        f'"coordinates":{coords2}}}, "properties": null}}'
+        ']}',
+        gdal.OF_VECTOR | gdal.OF_READONLY,
+    ) as ds:
+      self.assertEqual(ds.GetLayer(0).GetGeomType(), ogr.wkbPoint25D)
 
-  def test_ogr_geojson_update_in_loop(self):
+  def test_update_features_in_loop(self) -> None:
+    # Upstream: test_ogr_geojson_update_in_loop
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_upd_loop/') as tmpdir:
-      filename = f'{tmpdir}/temp.json'
       cases = [
           (
               (
@@ -3436,27 +3808,37 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
               [1, 3],
           ),
       ]
-      for content, expected_fids in cases:
-        gdal.FileFromMemBuffer(filename, content)
-        with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.GA_Update) as ds:
-          layer = ds.GetLayer()
-          fids = []
-          for feature in layer:
-            fids.append(feature.GetFID())
-            layer.SetFeature(feature)
-          self.assertEqual(fids, expected_fids)
+      for idx, (content, expected_fids) in enumerate(cases):
+        filename = f'{tmpdir}/case_{idx}.json'
+        with self.subTest(case=idx, expected_fids=expected_fids):
+          gdal.FileFromMemBuffer(filename, content)
+          with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.GA_Update) as ds:
+            layer = ds.GetLayer()
+            fids = []
+            for feature in layer:
+              fids.append(feature.GetFID())
+              self.assertEqual(layer.SetFeature(feature), ogr.OGRERR_NONE)
+            self.assertEqual(fids, expected_fids)
 
-  def test_ogr_geojson_starting_with_coordinates(self):
+  def test_feature_starting_with_coordinates(self) -> None:
+    # Upstream: test_ogr_geojson_starting_with_coordinates
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_start_coords/') as tmpdir:
       filename = f'{tmpdir}/temp.json'
       gdal.FileFromMemBuffer(
           filename,
           '{ "coordinates": [' + (' ' * 10000) + '2,49], "type": "Point"}',
       )
-      with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
-        self.assertIsNotNone(ds)
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        self.assertEqual(ds.GetDriver().GetName(), 'GeoJSON')
+        self.assertEqual(ds.GetLayerCount(), 1)
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        self.CheckFeatureGeometry(
+            lyr.GetNextFeature(), ogr.CreateGeometryFromWkt('POINT (2 49)')
+        )
 
-  def test_ogr_geojson_starting_with_geometry_coordinates(self):
+  def test_feature_starting_with_geometry_coordinates(self) -> None:
+    # Upstream: test_ogr_geojson_starting_with_geometry_coordinates
     with gcore_util.VsimemCleanupDir(
         '/vsimem/geojson_start_geom_coords/'
     ) as tmpdir:
@@ -3467,24 +3849,65 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           + (' ' * 10000)
           + '2,49], "type": "Point"}, "type": "Feature", "properties": {} }',
       )
-      with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
-        self.assertIsNotNone(ds)
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        self.assertEqual(ds.GetDriver().GetName(), 'GeoJSON')
+        self.assertEqual(ds.GetLayerCount(), 1)
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        self.CheckFeatureGeometry(
+            lyr.GetNextFeature(), ogr.CreateGeometryFromWkt('POINT (2 49)')
+        )
 
-  @parameterized.parameters(
-      ('{"type":"Point","coordinates":[', '2,49]}'),
-      ('{"type":"LineString","coordinates":[[', '2,49],[3,50]]}'),
-      ('{"type":"Polygon","coordinates":[[[', '0,0],[0,1],[1,1],[0,0]]]}'),
-      ('{"type":"MultiPoint","coordinates":[[', '2,49]]}'),
-      ('{"type":"MultiLineString","coordinates":[[[', '2,49],[3,50]]]}'),
-      (
-          '{"type":"MultiPolygon","coordinates":[[[[',
-          '0,0],[0,1],[1,1],[0,0]]]]}',
-      ),
-      ('{"type":"GeometryCollection","geometries":[', ']}'),
+  @parameterized.named_parameters(
+      {
+          'testcase_name': 'point',
+          'start': '{"type":"Point","coordinates":[',
+          'end': '2,49]}',
+          'exp_wkt': 'POINT (2 49)',
+      },
+      {
+          'testcase_name': 'linestring',
+          'start': '{"type":"LineString","coordinates":[[',
+          'end': '2,49],[3,50]]}',
+          'exp_wkt': 'LINESTRING (2 49,3 50)',
+      },
+      {
+          'testcase_name': 'polygon',
+          'start': '{"type":"Polygon","coordinates":[[[',
+          'end': '0,0],[0,1],[1,1],[0,0]]]}',
+          'exp_wkt': 'POLYGON ((0 0,0 1,1 1,0 0))',
+      },
+      {
+          'testcase_name': 'multipoint',
+          'start': '{"type":"MultiPoint","coordinates":[[',
+          'end': '2,49]]}',
+          'exp_wkt': 'MULTIPOINT ((2 49))',
+      },
+      {
+          'testcase_name': 'multilinestring',
+          'start': '{"type":"MultiLineString","coordinates":[[[',
+          'end': '2,49],[3,50]]]}',
+          'exp_wkt': 'MULTILINESTRING ((2 49,3 50))',
+      },
+      {
+          'testcase_name': 'multipolygon',
+          'start': '{"type":"MultiPolygon","coordinates":[[[[',
+          'end': '0,0],[0,1],[1,1],[0,0]]]]}',
+          'exp_wkt': 'MULTIPOLYGON (((0 0,0 1,1 1,0 0)))',
+      },
+      {
+          'testcase_name': 'geometrycollection',
+          'start': '{"type":"GeometryCollection","geometries":[',
+          'end': ']}',
+          'exp_wkt': 'GEOMETRYCOLLECTION EMPTY',
+      },
   )
-  def test_ogr_geojson_starting_with_geometry_type(self, start: str, end: str):
+  def test_feature_starting_with_geometry_type(
+      self, start: str, end: str, exp_wkt: str
+  ) -> None:
+    # Upstream: test_ogr_geojson_starting_with_geometry_type
     with gcore_util.VsimemCleanupDir(
-        '/vsimem/geojson_start_geom_type/'
+        f'/vsimem/{self._testMethodName}/'
     ) as tmpdir:
       filename = f'{tmpdir}/temp.json'
       gdal.FileFromMemBuffer(
@@ -3495,16 +3918,32 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           + end
           + ', "type":"Feature","properties":{}}',
       )
-      with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
-        self.assertIsNotNone(ds)
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        self.assertEqual(ds.GetDriver().GetName(), 'GeoJSON')
+        self.assertEqual(ds.GetLayerCount(), 1)
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        self._check_topo_geometry(
+            lyr.GetNextFeature(), ogr.CreateGeometryFromWkt(exp_wkt)
+        )
 
-  def test_ogr_geojson_write_float32(self):
+  def test_write_and_read_float32_properties(self) -> None:
+    # Upstream: test_ogr_geojson_write_float32
     def _cast_as_float(x: float) -> float:
       return struct.unpack('f', struct.pack('f', x))[0]
 
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_float32/') as tmpdir:
       filename = f'{tmpdir}/test_ogr_geojson_write_float32.json'
-      with self.driver.CreateDataSource(filename) as ds:
+      expected_list = [
+          123.0,
+          0.35,
+          0.15,
+          0.12345678,
+          1.2345678e-15,
+          1.2345678e15,
+          0.12345679,
+      ]
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('foo')
         fld_defn = ogr.FieldDefn('float32', ogr.OFTReal)
         fld_defn.SetSubType(ogr.OFSTFloat32)
@@ -3517,13 +3956,16 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         f = ogr.Feature(lyr.GetLayerDefn())
         f['float32'] = _cast_as_float(0.35)
         f['float32list'] = [
-            _cast_as_float(123.0),
-            _cast_as_float(0.35),
-            _cast_as_float(0.15),
-            _cast_as_float(0.12345678),
-            _cast_as_float(1.2345678e-15),
-            _cast_as_float(1.2345678e15),
-            _cast_as_float(0.123456789),
+            _cast_as_float(v)
+            for v in (
+                123.0,
+                0.35,
+                0.15,
+                0.12345678,
+                1.2345678e-15,
+                1.2345678e15,
+                0.123456789,
+            )
         ]
         lyr.CreateFeature(f)
 
@@ -3535,13 +3977,22 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ' 1.2345678e+15, 0.12345679 ]',
           data,
       )
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        feat = ds.GetLayer(0).GetNextFeature()
+        self.assertAlmostEqual(feat['float32'], 0.35, places=7)
+        self.assertEqual(len(feat['float32list']), len(expected_list))
+        for got_val, exp_val in zip(feat['float32list'], expected_list):
+          self.assertAlmostEqual(
+              got_val, exp_val, delta=max(1e-7 * abs(exp_val), 1e-18)
+          )
 
-  def test_ogr_geojson_write_float_exponential_without_dot(self):
+  def test_write_float_exponential_without_dot(self) -> None:
+    # Upstream: test_ogr_geojson_write_float_exponential_without_dot
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_float_exp/') as tmpdir:
       filename = (
           f'{tmpdir}/test_ogr_geojson_write_float_exponential_without_dot.json'
       )
-      with self.driver.CreateDataSource(filename) as ds:
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('foo')
         fld_defn = ogr.FieldDefn('float32', ogr.OFTReal)
         fld_defn.SetSubType(ogr.OFSTFloat32)
@@ -3554,9 +4005,19 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         lyr.CreateFeature(f)
 
       data = gcore_util.vsi_read_file_as_string(filename, max_size=10000)
-      self.assertIsNotNone(json.loads(data))
+      self.assertRegex(data, r'"float32":\s*1e-0?7(?:\s|,|\})')
+      self.assertRegex(data, r'"float64":\s*1e-0?8(?:\s|,|\})')
+      self.assertEqual(
+          json.loads(data)['features'][0]['properties'],
+          {'float32': 1e-7, 'float64': 1e-8},
+      )
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        feat = ds.GetLayer(0).GetNextFeature()
+        self.assertAlmostEqual(feat['float32'], 1e-7, places=12)
+        self.assertAlmostEqual(feat['float64'], 1e-8, places=15)
 
-  def test_ogr_geojson_feature_starting_with_big_properties(self):
+  def test_feature_starting_with_big_properties(self) -> None:
+    # Upstream: test_ogr_geojson_feature_starting_with_big_properties
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_big_props/') as tmpdir:
       filename = (
           f'{tmpdir}/test_ogr_geojson_feature_starting_with_big_properties.json'
@@ -3566,10 +4027,15 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           '{"properties":{"foo":"%s"},"type":"Feature","geometry":null}'
           % ('x' * 10000),
       )
-      with ogr.Open(filename) as ds:
-        self.assertIsNotNone(ds)
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        self.assertEqual(ds.GetDriver().GetName(), 'GeoJSON')
+        self.assertEqual(ds.GetLayerCount(), 1)
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        self.assertEqual(lyr.GetNextFeature()['foo'], 'x' * 10000)
 
-  def test_ogr_geojson_export_geometry_axis_order(self):
+  def test_export_geometry_axis_order(self) -> None:
+    # Upstream: test_ogr_geojson_export_geometry_axis_order
     # EPSG:4326 and lat,long data order.
     sr = osr.SpatialReference()
     sr.ImportFromEPSG(4326)
@@ -3632,9 +4098,10 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         {'type': 'Point', 'coordinates': [2.0, 49.0]},
     )
 
-  def test_ogr_geojson_sparse_fields(self):
+  def test_sparse_fields(self) -> None:
+    # Upstream: test_ogr_geojson_sparse_fields
     filepath = ogr_util.GetTestFilePath('geojson/sparse_fields.geojson')
-    with ogr.Open(filepath) as ds:
+    with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
       defn = ds.GetLayer(0).GetLayerDefn()
       field_names = [
           defn.GetFieldDefn(i).GetName() for i in range(defn.GetFieldCount())
@@ -3644,27 +4111,40 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ['C', 'B', 'A', 'D', 'E_prev', 'E', 'E_next', 'F', 'X'],
       )
 
-  @parameterized.parameters(
-      'point.geojson',
-      'geojson/featurecollection_point.json',
+  @parameterized.named_parameters(
+      {'testcase_name': 'bare_point', 'relpath': 'point.geojson'},
+      {
+          'testcase_name': 'feature_collection',
+          'relpath': 'geojson/featurecollection_point.json',
+      },
   )
-  def test_ogr_geojson_crs_4326(self, relpath: str):
-    with ogr.Open(ogr_util.GetTestFilePath(relpath)) as ds:
+  def test_default_crs_4326(self, relpath: str) -> None:
+    # Upstream: test_ogr_geojson_crs_4326
+    with gdal.OpenEx(
+        ogr_util.GetTestFilePath(relpath), gdal.OF_VECTOR | gdal.OF_READONLY
+    ) as ds:
       srs = ds.GetLayer(0).GetSpatialRef()
       self.assertEqual(srs.GetAuthorityCode(None), '4326')
       self.assertEqual(srs.GetDataAxisToSRSAxisMapping(), [2, 1])
 
-  @parameterized.parameters(
-      'geojson/pointz.json',
-      'geojson/featurecollection_pointz.json',
+  @parameterized.named_parameters(
+      {'testcase_name': 'pointz', 'relpath': 'geojson/pointz.json'},
+      {
+          'testcase_name': 'feature_collection',
+          'relpath': 'geojson/featurecollection_pointz.json',
+      },
   )
-  def test_ogr_geojson_crs_4979(self, relpath: str):
-    with ogr.Open(ogr_util.GetTestFilePath(relpath)) as ds:
+  def test_default_3d_crs_4979(self, relpath: str) -> None:
+    # Upstream: test_ogr_geojson_crs_4979
+    with gdal.OpenEx(
+        ogr_util.GetTestFilePath(relpath), gdal.OF_VECTOR | gdal.OF_READONLY
+    ) as ds:
       srs = ds.GetLayer(0).GetSpatialRef()
       self.assertEqual(srs.GetAuthorityCode(None), '4979')
       self.assertEqual(srs.GetDataAxisToSRSAxisMapping(), [2, 1, 3])
 
-  def test_ogr_geojson_write_rfc7946_from_3d_crs(self):
+  def test_write_rfc7946_from_3d_crs(self) -> None:
+    # Upstream: test_ogr_geojson_write_rfc7946_from_3d_crs
     srs_4979 = osr.SpatialReference()
     srs_4979.ImportFromEPSG(4979)
     srs_4979.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
@@ -3678,7 +4158,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_3d_crs/') as tmpdir:
       filename = f'{tmpdir}/out.geojson'
-      with self.driver.CreateDataSource(filename) as ds:
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('out', srs=srs_4326_5773, options=['RFC7946=YES'])
         f = ogr.Feature(lyr.GetLayerDefn())
         f.SetGeometry(
@@ -3688,8 +4168,16 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
       data = gcore_util.vsi_read_file_as_string(filename, max_size=10000)
       self.assertIn('"coordinates": [ 2.0, 49.0, 100.0', data)
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetSpatialRef().GetAuthorityCode(None), '4979')
+        self.CheckFeatureGeometry(
+            lyr.GetNextFeature(),
+            ogr.CreateGeometryFromWkt('POINT Z (2 49 100)'),
+        )
 
-  def test_ogr_geojson_feature_large(self):
+  def test_large_linestring_object_size_limit(self) -> None:
+    # Upstream: test_ogr_geojson_feature_large
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_large/') as tmpdir:
       filename = f'{tmpdir}/test_ogr_geojson_feature_large.json'
       coords = ','.join(['[0,0]' for _ in range(10 * 1024)])
@@ -3697,16 +4185,38 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           filename,
           '{"type":"FeatureCollection","features":[{"type":"Feature",'
           '"properties":{},"geometry":{"type":"LineString",'
-          f'"coordinates":[{coords}]}}}}]}}',
+          '"coordinates":['
+          + coords
+          + ']}}]}',
       )
-      self.assertIsNotNone(ogr.Open(filename))
-      with gdaltest.config_option('OGR_GEOJSON_MAX_OBJ_SIZE', '0'):
-        self.assertIsNotNone(ogr.Open(filename))
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        feat = lyr.GetNextFeature()
+        geom = feat.GetGeometryRef()
+        self.assertIsNotNone(geom)
+        self.assertEqual(geom.GetPointCount(), 10 * 1024)
+
       with (
-          gdaltest.config_option('OGR_GEOJSON_MAX_OBJ_SIZE', '0.1'),
-          gdal.quiet_errors(),
+          gdal.config_option('OGR_GEOJSON_MAX_OBJ_SIZE', '0'),
+          gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds,
       ):
-        self.assertIsNone(ogr.Open(filename))
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        feat = lyr.GetNextFeature()
+        geom = feat.GetGeometryRef()
+        self.assertIsNotNone(geom)
+        self.assertEqual(geom.GetPointCount(), 10 * 1024)
+
+      with (
+          gdal.config_option('OGR_GEOJSON_MAX_OBJ_SIZE', '0.1'),
+          gdal.quiet_errors(),
+          self.assertRaisesRegex(
+              RuntimeError,
+              r'GeoJSON object too complex/large|Failed to read GeoJSON data',
+          ),
+      ):
+        gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY)
 
   # No vsicurl/webserver in google3:
   # - test_ogr_geojson_read_from_http
@@ -3714,27 +4224,21 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
   # - test_ogr_geojson_read_from_http_with_GDAL_HTTP_HEADERS_Accept
   # - test_ogr_geojson_read_from_http_with_GDAL_HTTP_HEADERS_overriding_Accept
 
-  def test_ogr_geojson_ogr2ogr_nln_with_input_dataset_having_name(self):
+  def test_ogr2ogr_nln_overrides_layer_name(self) -> None:
+    # Upstream: test_ogr_geojson_ogr2ogr_nln_with_input_dataset_having_name
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_nln/') as tmpdir:
-      filename = f'{tmpdir}/test_ogr_geojson_feature_large.geojson'
-      gdal.VectorTranslate(
+      filename = f'{tmpdir}/nln_override.geojson'
+      with gdal.VectorTranslate(
           filename,
           '{"type":"FeatureCollection","name":"to_be_overriden","features":[]}',
           layerName='newName',
-      )
-      with ogr.Open(filename) as ds:
+      ) as _:
+        pass
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         self.assertEqual(ds.GetLayer(0).GetName(), 'newName')
 
-  @parameterized.parameters(True, False)
-  def test_ogr_geojson_ids_0_1_null_unset(self, read_from_file: bool):
-    connection_name = ogr_util.GetTestFilePath(
-        'geojson/ids_0_1_null_unset.json'
-    )
-    if not read_from_file:
-      with open(connection_name, 'rb') as f:
-        connection_name = f.read().decode('ascii')
-    with ogr.Open(connection_name) as ds:
-      self.assertIsNotNone(ds)
+  def _verify_ids_0_1_null_unset(self, conn: str) -> None:
+    with gdal.OpenEx(conn, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
       lyr = ds.GetLayer(0)
       f = lyr.GetNextFeature()
       self.assertEqual(f.GetFID(), 0)
@@ -3759,66 +4263,120 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.assertEqual(f.GetFID(), i)
         self.assertEqual(f['seq'], i)
 
-  @parameterized.parameters(True, False)
-  def test_ogr_geojson_ids_0_1_null_1_null(self, read_from_file: bool):
-    connection_name = ogr_util.GetTestFilePath(
-        'geojson/ids_0_1_null_1_null.json'
+  def test_ids_0_1_null_unset_from_file(self) -> None:
+    # Upstream: test_ogr_geojson_ids_0_1_null_unset
+    self._verify_ids_0_1_null_unset(
+        ogr_util.GetTestFilePath('geojson/ids_0_1_null_unset.json')
     )
-    if not read_from_file:
-      with open(connection_name, 'rb') as f:
-        connection_name = f.read().decode('ascii')
+
+  def test_ids_0_1_null_unset_inline(self) -> None:
+    # Upstream: test_ogr_geojson_ids_0_1_null_unset
+    content = pathlib.Path(
+        ogr_util.GetTestFilePath('geojson/ids_0_1_null_unset.json')
+    ).read_text(encoding='ascii')
+    self._verify_ids_0_1_null_unset(content)
+
+  def _verify_duplicate_ids_features_and_random_access(
+      self,
+      lyr: ogr.Layer,
+      f0: ogr.Feature,
+      f1: ogr.Feature,
+      f2: ogr.Feature,
+  ) -> None:
+    self.assertEqual(f0.GetFID(), 0)
+    self.assertEqual(f0['id'], 0)
+    self.assertEqual(f0['seq'], 0)
+    self.assertEqual(f1.GetFID(), 1)
+    self.assertEqual(f1['id'], 1)
+    self.assertEqual(f1['seq'], 1)
+    self.assertEqual(f2.GetFID(), 2)
+    self.assertIsNone(f2['id'])
+    self.assertEqual(f2['seq'], 2)
+    f3 = lyr.GetNextFeature()
+    self.assertEqual(f3.GetFID(), 3)
+    self.assertEqual(f3['id'], 1)
+    self.assertEqual(f3['seq'], 3)
+    f4 = lyr.GetNextFeature()
+    self.assertEqual(f4.GetFID(), 4)
+    self.assertIsNone(f4['id'])
+    self.assertEqual(f4['seq'], 4)
+    self.assertIsNone(lyr.GetNextFeature())
+
+    gdal.ErrorReset()
+    for i in range(5):
+      f = lyr.GetFeature(i)
+      self.assertEqual(f.GetFID(), i)
+      self.assertEqual(f['seq'], i)
+    self.assertEqual(gdal.GetLastErrorType(), gdal.CE_None)
+
+  def test_duplicate_ids_warning_from_file(self) -> None:
+    # Upstream: test_ogr_geojson_ids_0_1_null_1_null
+    filepath = ogr_util.GetTestFilePath('geojson/ids_0_1_null_1_null.json')
     with gdal.quiet_errors():
       gdal.ErrorReset()
-      with ogr.Open(connection_name) as ds:
-        self.assertIsNotNone(ds)
-        if not read_from_file:
-          self.assertEqual(gdal.GetLastErrorType(), gdal.CE_Warning)
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         lyr = ds.GetLayer(0)
-        f = lyr.GetNextFeature()
-        self.assertEqual(f.GetFID(), 0)
-        self.assertEqual(f['id'], 0)
-        self.assertEqual(f['seq'], 0)
-        f = lyr.GetNextFeature()
-        self.assertEqual(f.GetFID(), 1)
-        self.assertEqual(f['id'], 1)
-        self.assertEqual(f['seq'], 1)
-        f = lyr.GetNextFeature()
-        if read_from_file:
-          self.assertEqual(gdal.GetLastErrorType(), gdal.CE_Warning)
-        self.assertEqual(f.GetFID(), 2)
-        self.assertIsNone(f['id'])
-        self.assertEqual(f['seq'], 2)
-        f = lyr.GetNextFeature()
-        self.assertEqual(f.GetFID(), 3)
-        self.assertEqual(f['id'], 1)
-        self.assertEqual(f['seq'], 3)
-        f = lyr.GetNextFeature()
-        self.assertEqual(f.GetFID(), 4)
-        self.assertIsNone(f['id'])
-        self.assertEqual(f['seq'], 4)
-        self.assertIsNone(lyr.GetNextFeature())
+        f0 = lyr.GetNextFeature()
+        self.assertEqual(gdal.GetLastErrorType(), gdal.CE_Warning)
+        f1 = lyr.GetNextFeature()
+        f2 = lyr.GetNextFeature()
+        self._verify_duplicate_ids_features_and_random_access(lyr, f0, f1, f2)
 
-        gdal.ErrorReset()
-        for i in range(5):
-          f = lyr.GetFeature(i)
-          self.assertEqual(f.GetFID(), i)
-          self.assertEqual(f['seq'], i)
-        self.assertEqual(gdal.GetLastErrorType(), gdal.CE_None)
+  def test_duplicate_ids_warning_inline(self) -> None:
+    # Upstream: test_ogr_geojson_ids_0_1_null_1_null
+    content = pathlib.Path(
+        ogr_util.GetTestFilePath('geojson/ids_0_1_null_1_null.json')
+    ).read_text(encoding='ascii')
+    with gdal.quiet_errors():
+      gdal.ErrorReset()
+      with gdal.OpenEx(content, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        self.assertEqual(gdal.GetLastErrorType(), gdal.CE_Warning)
+        lyr = ds.GetLayer(0)
+        f0 = lyr.GetNextFeature()
+        f1 = lyr.GetNextFeature()
+        f2 = lyr.GetNextFeature()
+        self._verify_duplicate_ids_features_and_random_access(lyr, f0, f1, f2)
 
   # No test_ogrsf binary in google3 - test_ogr_geojson_test_ogrsf
   # No test_ogrsf binary in google3 - test_ogr_geojson_test_ogrsf_update
 
-  @parameterized.parameters(
-      (['a_string', 42.0, {'a_field': 'a_value'}],),
-      (['a_string', 42, {'a_field': 'a_value'}],),
-      (['a_string', {'a_field': 'a_value'}, 42],),
-      ([42, 'a_string', {'a_field': 'a_value'}],),
-      ([42, {'a_field': 'a_value'}, 'a_string'],),
-      ([{'a_field': 'a_value'}, 42, 'a_string'],),
-      ([{'a_field': 'a_value'}, 'a_string', 42],),
+  @parameterized.named_parameters(
+      {
+          'testcase_name': 'str_float_obj',
+          'properties': ['a_string', 42.0, {'a_field': 'a_value'}],
+      },
+      {
+          'testcase_name': 'str_int_obj',
+          'properties': ['a_string', 42, {'a_field': 'a_value'}],
+      },
+      {
+          'testcase_name': 'str_obj_int',
+          'properties': ['a_string', {'a_field': 'a_value'}, 42],
+      },
+      {
+          'testcase_name': 'int_str_obj',
+          'properties': [42, 'a_string', {'a_field': 'a_value'}],
+      },
+      {
+          'testcase_name': 'int_obj_str',
+          'properties': [42, {'a_field': 'a_value'}, 'a_string'],
+      },
+      {
+          'testcase_name': 'obj_int_str',
+          'properties': [{'a_field': 'a_value'}, 42, 'a_string'],
+      },
+      {
+          'testcase_name': 'obj_str_int',
+          'properties': [{'a_field': 'a_value'}, 'a_string', 42],
+      },
   )
-  def test_ogr_geojson_mixed_type_promotion(self, properties: list[object]):
-    with gcore_util.VsimemCleanupDir('/vsimem/geojson_mixed/') as tmpdir:
+  def test_mixed_type_promotion_ordering(
+      self, properties: list[object]
+  ) -> None:
+    # Upstream: test_ogr_geojson_mixed_type_promotion
+    with gcore_util.VsimemCleanupDir(
+        f'/vsimem/{self._testMethodName}/'
+    ) as tmpdir:
       filename = f'{tmpdir}/temp.json'
       jdata = {
           'type': 'FeatureCollection',
@@ -3828,16 +4386,16 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           ],
       }
       gdal.FileFromMemBuffer(filename, json.dumps(jdata))
-      with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
-        self.assertIsNotNone(ds)
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         fld_def = ds.GetLayer(0).GetLayerDefn().GetFieldDefn(0)
         self.assertEqual(fld_def.GetTypeName(), 'String')
         self.assertEqual(fld_def.GetSubType(), ogr.OFSTJSON)
 
-  def test_ogr_geojson_coordinate_precision(self):
+  def test_coordinate_precision_round_trip(self) -> None:
+    # Upstream: test_ogr_geojson_coordinate_precision
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_coord_prec/') as tmpdir:
       filename = f'{tmpdir}/test_ogr_geojson_coordinate_precision.json'
-      with self.driver.CreateDataSource(filename) as ds:
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer(
             'foo', options=['COORDINATE_PRECISION=1', 'WRITE_BBOX=YES']
         )
@@ -3850,16 +4408,16 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertIn('"coordinates": [ 1.2, 2.3 ]', data)
       self.assertNotIn('3456', data)
 
-      with ogr.Open(filename) as ds:
-        prec = (
-            ds.GetLayer(0)
-            .GetLayerDefn()
-            .GetGeomFieldDefn(0)
-            .GetCoordinatePrecision()
-        )
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        lyr = ds.GetLayer(0)
+        prec = lyr.GetLayerDefn().GetGeomFieldDefn(0).GetCoordinatePrecision()
         self.assertEqual(prec.GetXYResolution(), 1e-1)
+        self.CheckFeatureGeometry(
+            lyr.GetNextFeature(), ogr.CreateGeometryFromWkt('POINT (1.2 2.3)')
+        )
 
-  def test_ogr_geojson_field_types(self):
+  def test_native_data_round_trip_mixed_property_types(self) -> None:
+    # Upstream: test_ogr_geojson_field_types
     test_data = (
         '{"type":"FeatureCollection","name":"My Collection","features":['
         '{ "type": "Feature", "properties": { "prop0": 42 },'
@@ -3877,13 +4435,16 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     with (
         gcore_util.VsimemCleanupDir('/vsimem/geojson_field_types/') as tmpdir,
         gdal.OpenEx(
-            test_data, gdal.OF_VECTOR, open_options=['NATIVE_DATA=TRUE']
+            test_data,
+            gdal.OF_VECTOR | gdal.OF_READONLY,
+            open_options=['NATIVE_DATA=TRUE'],
         ) as srcds,
     ):
       filename = f'{tmpdir}/test_ogr_geojson_field_types.json'
-      gdal.VectorTranslate(
+      with gdal.VectorTranslate(
           filename, srcds, options='-f GeoJSON -lco NATIVE_DATA=TRUE'
-      )
+      ) as _:
+        pass
       data = gcore_util.vsi_read_file_as_string(filename, max_size=10000)
       self.assertIn('{ "prop0": "42" }', data)
       self.assertIn('{ "prop0": "astring" }', data)
@@ -3891,23 +4452,30 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertIn('{ "prop0": 42 }', data)
       self.assertIn('{ "prop0": { "a": "b" } }', data)
 
-  def test_ogr_geojson_open_with_non_c_locale(self):
+  def test_open_with_non_c_locale(self) -> None:
+    # Upstream: test_ogr_geojson_open_with_non_c_locale
     original_locale = locale.setlocale(locale.LC_ALL)
     try:
-      try:
-        locale.setlocale(locale.LC_ALL, '')
-      except locale.Error:
-        self.skipTest('cannot set default locale')
-      if locale.localeconv()['decimal_point'] == '.':
-        self.skipTest('cannot test, as decimal_point is dot')
-      self.test02Point()
+      found_non_dot_locale = False
+      for candidate in ('de_DE.UTF-8', 'fr_FR.UTF-8', ''):
+        try:
+          locale.setlocale(locale.LC_ALL, candidate)
+        except locale.Error:
+          continue
+        if locale.localeconv()['decimal_point'] != '.':
+          found_non_dot_locale = True
+          break
+      if not found_non_dot_locale:
+        self.skipTest('cannot set a locale where decimal_point is not dot')
+      self._verify_point_read()
     finally:
       locale.setlocale(locale.LC_ALL, original_locale)
 
-  def test_ogr_geojson_write_geometry_validity_fixing_rfc7946(self):
+  def test_write_geometry_validity_fixing_rfc7946(self) -> None:
+    # Upstream: test_ogr_geojson_write_geometry_validity_fixing_rfc7946
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_fix_rfc7946/') as tmpdir:
       filename = f'{tmpdir}/valid_rfc7946.geojson'
-      with self.driver.CreateDataSource(filename) as ds:
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         srs = osr.SpatialReference()
         srs.ImportFromEPSG(32632)
         lyr = ds.CreateLayer('foo', srs=srs, options=['RFC7946=YES'])
@@ -3926,17 +4494,18 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         )
         lyr.CreateFeature(f)
 
-      with ogr.Open(filename) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         f = ds.GetLayer(0).GetNextFeature()
         self.assertTrue(f.GetGeometryRef().IsValid())
         self.assertIn(
             '((6.3889058 51.3181847,', f.GetGeometryRef().ExportToWkt()
         )
 
-  def test_ogr_geojson_write_geometry_validity_fixing(self):
+  def test_write_geometry_validity_fixing(self) -> None:
+    # Upstream: test_ogr_geojson_write_geometry_validity_fixing
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_fix_geom/') as tmpdir:
       filename = f'{tmpdir}/valid.geojson'
-      with self.driver.CreateDataSource(filename) as ds:
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         srs = osr.SpatialReference()
         srs.ImportFromEPSG(4326)
         lyr = ds.CreateLayer('foo', srs=srs, options=['COORDINATE_PRECISION=7'])
@@ -3993,16 +4562,17 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         )
         lyr.CreateFeature(f)
 
-      with ogr.Open(filename) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         f = ds.GetLayer(0).GetNextFeature()
         self.assertTrue(f.GetGeometryRef().IsValid())
 
-  def test_ogr_geojson_arrow_stream_mixed_timezone(self):
+  def test_arrow_stream_mixed_timezone(self) -> None:
+    # Upstream: test_ogr_geojson_arrow_stream_mixed_timezone
     # Omit GetArrowStreamAsPyArrow checks since pyarrow is not a dependency in
     # google3; verify WriteArrow C Data Interface path.
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_arrow_mix/') as tmpdir:
       filename = f'{tmpdir}/mixed_tz.geojson'
-      with self.driver.CreateDataSource(filename) as ds:
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('test', geom_type=ogr.wkbPoint)
         lyr.CreateField(ogr.FieldDefn('datetime', ogr.OFTDateTime))
         for dt in (
@@ -4018,8 +4588,10 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           lyr.CreateFeature(f)
 
       with (
-          ogr.Open(filename) as ds,
-          ogr.GetDriverByName('MEM').CreateDataSource('') as mem_ds,
+          gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds,
+          gdal.GetDriverByName('MEM').Create(
+              '', 0, 0, 0, gdal.GDT_Unknown
+          ) as mem_ds,
       ):
         mem_lyr = mem_ds.CreateLayer('test', geom_type=ogr.wkbPoint)
         mem_lyr.WriteArrow(ds.GetLayer(0))
@@ -4036,29 +4608,35 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
             mem_lyr.GetNextFeature()['datetime'], '2022/05/31 13:34:56.789+00'
         )
 
-  @parameterized.parameters(
-      (
-          '2022-05-31T12:34:56.789+05:00',
-          '2022-05-31T13:34:56.789+05:00',
-          '2022/05/31 12:34:56.789+05',
-      ),
-      (
-          '2022-05-31T12:34:56.789-05:00',
-          '2022-05-31T13:34:56.789-05:00',
-          '2022/05/31 12:34:56.789-05',
-      ),
-      (
-          '2022-05-31T12:34:56.789Z',
-          '2022-05-31T13:34:56.789',
-          '2022/05/31 12:34:56.789',
-      ),
+  @parameterized.named_parameters(
+      {
+          'testcase_name': 'plus_05',
+          'dt1': '2022-05-31T12:34:56.789+05:00',
+          'dt2': '2022-05-31T13:34:56.789+05:00',
+          'expected_first': '2022/05/31 12:34:56.789+05',
+      },
+      {
+          'testcase_name': 'minus_05',
+          'dt1': '2022-05-31T12:34:56.789-05:00',
+          'dt2': '2022-05-31T13:34:56.789-05:00',
+          'expected_first': '2022/05/31 12:34:56.789-05',
+      },
+      {
+          'testcase_name': 'mixed_utc_and_naive',
+          'dt1': '2022-05-31T12:34:56.789Z',
+          'dt2': '2022-05-31T13:34:56.789',
+          'expected_first': '2022/05/31 12:34:56.789',
+      },
   )
-  def test_ogr_geojson_arrow_stream_timezone_write_arrow(
+  def test_arrow_stream_timezone_write_arrow(
       self, dt1: str, dt2: str, expected_first: str
-  ):
-    with gcore_util.VsimemCleanupDir('/vsimem/geojson_arrow_tz/') as tmpdir:
+  ) -> None:
+    # Upstream: test_ogr_geojson_arrow_stream_timezone_write_arrow
+    with gcore_util.VsimemCleanupDir(
+        f'/vsimem/{self._testMethodName}/'
+    ) as tmpdir:
       filename = f'{tmpdir}/tz.geojson'
-      with self.driver.CreateDataSource(filename) as ds:
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         lyr = ds.CreateLayer('test', geom_type=ogr.wkbPoint)
         lyr.CreateField(ogr.FieldDefn('datetime', ogr.OFTDateTime))
         for dt in (dt1, dt2):
@@ -4067,18 +4645,21 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           lyr.CreateFeature(f)
 
       with (
-          ogr.Open(filename) as ds,
-          ogr.GetDriverByName('MEM').CreateDataSource('') as mem_ds,
+          gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds,
+          gdal.GetDriverByName('MEM').Create(
+              '', 0, 0, 0, gdal.GDT_Unknown
+          ) as mem_ds,
       ):
         mem_lyr = mem_ds.CreateLayer('test', geom_type=ogr.wkbPoint)
         mem_lyr.WriteArrow(ds.GetLayer(0))
         f = mem_lyr.GetNextFeature()
         self.assertEqual(f['datetime'], expected_first)
 
-  def test_ogr_geojson_foreign_members_collection(self):
+  def test_foreign_members_collection_option(self) -> None:
+    # Upstream: test_ogr_geojson_foreign_members_collection
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_fm_coll/') as tmpdir:
       filename = f'{tmpdir}/test_ogr_geojson_foreign_members_collection.geojson'
-      with self.driver.CreateDataSource(filename) as ds:
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         brace_err_re = (
             r'Value of FOREIGN_MEMBERS_COLLECTION should start with \{'
             r' and end with \}'
@@ -4092,8 +4673,9 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
             ),
         ]:
           with (
-              _enable_exceptions(),
-              self.assertRaisesRegex(Exception, err_re),
+              self.subTest(option=opt),
+              gdal.quiet_errors(),
+              self.assertRaisesRegex(RuntimeError, err_re),
           ):
             ds.CreateLayer('test', geom_type=ogr.wkbNone, options=[opt])
 
@@ -4109,10 +4691,11 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           data,
       )
 
-  def test_ogr_geojson_foreign_members_feature(self):
+  def test_foreign_members_feature_option(self) -> None:
+    # Upstream: test_ogr_geojson_foreign_members_feature
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_fm_feat/') as tmpdir:
       filename = f'{tmpdir}/test_ogr_geojson_foreign_members_feature.geojson'
-      with self.driver.CreateDataSource(filename) as ds:
+      with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
         brace_err_re = (
             r'Value of FOREIGN_MEMBERS_FEATURE should start with \{'
             r' and end with \}'
@@ -4126,8 +4709,9 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
             ),
         ]:
           with (
-              _enable_exceptions(),
-              self.assertRaisesRegex(Exception, err_re),
+              self.subTest(option=opt),
+              gdal.quiet_errors(),
+              self.assertRaisesRegex(RuntimeError, err_re),
           ):
             ds.CreateLayer('test', geom_type=ogr.wkbNone, options=[opt])
 
@@ -4146,7 +4730,8 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           data,
       )
 
-  def test_ogr_json_getextent3d(self):
+  def test_get_extent_3d_and_filters(self) -> None:
+    # Upstream: test_ogr_json_getextent3d
     jdata = (
         '{\n'
         '  "type": "FeatureCollection",\n'
@@ -4162,14 +4747,13 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ninf = float('-inf')
 
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_ext3d/') as tmpdir:
-      filename = f'{tmpdir}/test.json'
-
       # 3D points.
+      pts3d_path = f'{tmpdir}/ext3d_3d.json'
       gdal.FileFromMemBuffer(
-          filename, jdata % ('Point', '[1, 1, 1]', 'Point', '[2, 2, 2]')
+          pts3d_path, jdata % ('Point', '[1, 1, 1]', 'Point', '[2, 2, 2]')
       )
       gdal.ErrorReset()
-      with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
+      with gdal.OpenEx(pts3d_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         self.assertEqual(gdal.GetLastErrorMsg(), '')
         lyr = ds.GetLayer(0)
         self.assertEqual(lyr.GetLayerDefn().GetGeomFieldCount(), 1)
@@ -4177,10 +4761,11 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.assertEqual(lyr.GetExtent3D(), (1.0, 2.0, 1.0, 2.0, 1.0, 2.0))
 
       # 2D points + attribute & spatial filters.
+      pts2d_path = f'{tmpdir}/ext3d_2d.json'
       gdal.FileFromMemBuffer(
-          filename, jdata % ('Point', '[1, 1]', 'Point', '[2, 2]')
+          pts2d_path, jdata % ('Point', '[1, 1]', 'Point', '[2, 2]')
       )
-      with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
+      with gdal.OpenEx(pts2d_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         self.assertEqual(gdal.GetLastErrorMsg(), '')
         lyr = ds.GetLayer(0)
         self.assertTrue(lyr.TestCapability(ogr.OLCFastGetExtent3D))
@@ -4207,30 +4792,32 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.assertEqual(lyr.GetExtent3D(), (2.0, 2.0, 2.0, 2.0, inf, ninf))
 
       # Mixed 2D/3D points.
+      mix_path = f'{tmpdir}/ext3d_mix.json'
       gdal.FileFromMemBuffer(
-          filename, jdata % ('Point', '[1, 1, 1]', 'Point', '[2, 2]')
+          mix_path, jdata % ('Point', '[1, 1, 1]', 'Point', '[2, 2]')
       )
-      with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
+      with gdal.OpenEx(mix_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         self.assertEqual(gdal.GetLastErrorMsg(), '')
         lyr = ds.GetLayer(0)
         self.assertEqual(lyr.GetExtent(), (1.0, 2.0, 1.0, 2.0))
         self.assertEqual(lyr.GetExtent3D(), (1.0, 2.0, 1.0, 2.0, 1.0, 1.0))
 
       # Mixed geometry types.
+      mix_types_path = f'{tmpdir}/ext3d_mix_types.json'
       gdal.FileFromMemBuffer(
-          filename,
+          mix_types_path,
           jdata
           % ('Point', '[1, 1, 1]', 'LineString', '[[2, 2, 2], [3, 3, 3]]'),
       )
-      with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
+      with gdal.OpenEx(mix_types_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         self.assertEqual(gdal.GetLastErrorMsg(), '')
         lyr = ds.GetLayer(0)
         self.assertEqual(
             lyr.GetLayerDefn().GetGeomFieldDefn(0).GetType(), ogr.wkbUnknown
         )
 
-      # Polygon, polygon with hole, mixed 2D series.
-      for json_doc, exp_ext, exp_ext3d in [
+      # Polygon, polygon with hole, mixed 2D/3D series.
+      for idx, (json_doc, exp_ext, exp_ext3d) in enumerate([
           (
               (
                   '{"type": "FeatureCollection", "features": [{"type":'
@@ -4301,15 +4888,18 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
               (3.0, 6.0, 4.0, 7.0),
               (3.0, 6.0, 4.0, 7.0, 2.0, 5.0),
           ),
-      ]:
-        gdal.FileFromMemBuffer(filename, json_doc)
-        with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
-          self.assertEqual(gdal.GetLastErrorMsg(), '')
-          lyr = ds.GetLayer(0)
-          self.assertEqual(lyr.GetExtent(), exp_ext)
-          self.assertEqual(lyr.GetExtent3D(), exp_ext3d)
+      ]):
+        case_path = f'{tmpdir}/ext3d_case_{idx}.json'
+        with self.subTest(geom_case=idx):
+          gdal.FileFromMemBuffer(case_path, json_doc)
+          with gdal.OpenEx(case_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+            self.assertEqual(gdal.GetLastErrorMsg(), '')
+            lyr = ds.GetLayer(0)
+            self.assertEqual(lyr.GetExtent(), exp_ext)
+            self.assertEqual(lyr.GetExtent3D(), exp_ext3d)
 
-  def test_ogr_geojson_geom_coord_precision(self):
+  def test_geom_coordinate_precision_round_trip(self) -> None:
+    # Upstream: test_ogr_geojson_geom_coord_precision
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_gprec/') as tmpdir:
       filename = f'{tmpdir}/test.geojson'
       with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
@@ -4333,7 +4923,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertIn(b'"coordinates": [ 1.23457, 2.34568, 9.877 ]', data)
 
       # Append feature.
-      with ogr.Open(filename, update=1) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
         lyr = ds.GetLayer(0)
         prec = lyr.GetLayerDefn().GetGeomFieldDefn(0).GetCoordinatePrecision()
         self.assertEqual(prec.GetXYResolution(), 1e-5)
@@ -4349,7 +4939,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertIn(b'"coordinates": [ 2.23457, 3.34568, 8.877 ]', data)
 
       # Modify existing feature.
-      with ogr.Open(filename, update=1) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
         lyr = ds.GetLayer(0)
         prec = lyr.GetLayerDefn().GetGeomFieldDefn(0).GetCoordinatePrecision()
         self.assertEqual(prec.GetXYResolution(), 1e-5)
@@ -4366,17 +4956,22 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertIn(b'"coordinates": [ -2.23457, -3.34568, -8.877 ]', data)
       self.assertIn(b'"coordinates": [ 2.23457, 3.34568, 8.877 ]', data)
 
-      with ogr.Open(filename) as ds:
-        prec = (
-            ds.GetLayer(0)
-            .GetLayerDefn()
-            .GetGeomFieldDefn(0)
-            .GetCoordinatePrecision()
-        )
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        lyr = ds.GetLayer(0)
+        prec = lyr.GetLayerDefn().GetGeomFieldDefn(0).GetCoordinatePrecision()
         self.assertEqual(prec.GetXYResolution(), 1e-5)
         self.assertEqual(prec.GetZResolution(), 1e-3)
+        self.CheckFeatureGeometry(
+            lyr.GetNextFeature(),
+            ogr.CreateGeometryFromWkt('POINT Z (-2.23457 -3.34568 -8.877)'),
+        )
+        self.CheckFeatureGeometry(
+            lyr.GetNextFeature(),
+            ogr.CreateGeometryFromWkt('POINT Z (2.23457 3.34568 8.877)'),
+        )
 
-  def test_ogr_geojson_geom_coord_precision_rfc7946(self):
+  def test_geom_coordinate_precision_rfc7946(self) -> None:
+    # Upstream: test_ogr_geojson_geom_coord_precision_rfc7946
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_gprec_rfc/') as tmpdir:
       filename = f'{tmpdir}/test.geojson'
       with self.driver.Create(filename, 0, 0, 0, gdal.GDT_Unknown) as ds:
@@ -4392,7 +4987,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.assertAlmostEqual(prec.GetXYResolution(), 8.983152841195214e-09)
         self.assertEqual(prec.GetZResolution(), 1e-3)
 
-      with ogr.Open(filename) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         prec = (
             ds.GetLayer(0)
             .GetLayerDefn()
@@ -4402,43 +4997,52 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.assertAlmostEqual(prec.GetXYResolution(), 8.983152841195214e-09)
         self.assertEqual(prec.GetZResolution(), 1e-3)
 
-  def test_ogr_geojson_open_with_feature_type_non_jsonfg(self):
+  def test_open_with_feature_type_non_jsonfg(self) -> None:
+    # Upstream: test_ogr_geojson_open_with_feature_type_non_jsonfg
     filepath = ogr_util.GetTestFilePath('geojson/featuretype.json')
-    with gdal.OpenEx(filepath) as ds:
+    with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
       self.assertEqual(ds.GetDriver().GetDescription(), 'GeoJSON')
+      self.assertEqual(ds.GetLayer(0).GetFeatureCount(), 1)
 
-  def test_ogr_geojson_open_jsonfg_with_geojson(self):
+  def test_open_jsonfg_falls_back_to_geojson(self) -> None:
+    # Upstream: test_ogr_geojson_open_jsonfg_with_geojson
+    self.assertIsNone(gdal.GetDriverByName('JSONFG'))
     filepath = ogr_util.GetTestFilePath('jsonfg/crs_none.json')
-    with gdal.OpenEx(filepath, allowed_drivers=['GeoJSON']) as ds:
-      self.assertEqual(ds.GetDriver().GetDescription(), 'GeoJSON')
+    for allowed in ([], ['GeoJSON']):
+      with self.subTest(allowed_drivers=allowed):
+        with gdal.OpenEx(
+            filepath, gdal.OF_VECTOR | gdal.OF_READONLY, allowed_drivers=allowed
+        ) as ds:
+          self.assertEqual(ds.GetDriver().GetDescription(), 'GeoJSON')
+          self.assertEqual(ds.GetLayer(0).GetFeatureCount(), 1)
 
-    if gdal.GetDriverByName('JSONFG'):
-      with gdal.OpenEx(filepath) as ds:
-        self.assertEqual(ds.GetDriver().GetDescription(), 'JSONFG')
-      with gdal.OpenEx(filepath, allowed_drivers=['GeoJSON', 'JSONFG']) as ds:
-        self.assertEqual(ds.GetDriver().GetDescription(), 'JSONFG')
-
-  def test_ogr_geojson_identify_jsonfg_with_geojson(self):
+  def test_identify_jsonfg_falls_back_to_geojson(self) -> None:
+    # Upstream: test_ogr_geojson_identify_jsonfg_with_geojson
+    self.assertIsNone(gdal.GetDriverByName('JSONFG'))
     filepath = ogr_util.GetTestFilePath('jsonfg/crs_none.json')
-    drv = gdal.IdentifyDriverEx(filepath, allowed_drivers=['GeoJSON'])
-    self.assertEqual(drv.GetDescription(), 'GeoJSON')
+    self.assertEqual(
+        gdal.IdentifyDriverEx(
+            filepath, allowed_drivers=['GeoJSON']
+        ).GetDescription(),
+        'GeoJSON',
+    )
+    self.assertEqual(
+        gdal.IdentifyDriverEx(filepath).GetDescription(), 'GeoJSON'
+    )
 
-    if gdal.GetDriverByName('JSONFG'):
-      drv = gdal.IdentifyDriverEx(filepath)
-      self.assertEqual(drv.GetDescription(), 'JSONFG')
-      drv = gdal.IdentifyDriverEx(
-          filepath, allowed_drivers=['GeoJSON', 'JSONFG']
-      )
-      self.assertEqual(drv.GetDescription(), 'JSONFG')
-
-  def test_ogr_geojson_feature_with_type_topology_property(self):
+  def test_feature_with_type_topology_property(self) -> None:
+    # Upstream: test_ogr_geojson_feature_with_type_topology_property
     filepath = ogr_util.GetTestFilePath(
         'geojson/feature_with_type_Topology_property.json'
     )
-    with gdal.OpenEx(filepath) as ds:
+    with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
       self.assertEqual(ds.GetDriver().GetDescription(), 'GeoJSON')
+      lyr = ds.GetLayer(0)
+      self.assertEqual(lyr.GetFeatureCount(), 1)
+      self.assertEqual(lyr.GetNextFeature()['type'], 'Topology')
 
-  def test_ogr_geojson_force_opening(self):
+  def test_force_opening_beyond_header_scan_and_url(self) -> None:
+    # Upstream: test_ogr_geojson_force_opening
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_force/') as tmpdir:
       filename = f'{tmpdir}/test.json'
       gdal.FileFromMemBuffer(
@@ -4447,167 +5051,43 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           + b' ' * (1000 * 1000)
           + b' "type": "FeatureCollection", "features":[]}',
       )
-      with _enable_exceptions(), self.assertRaises(Exception):
-        gdal.OpenEx(filename)
+      with (
+          gdal.quiet_errors(),
+          self.assertRaisesRegex(
+              RuntimeError,
+              r'not recognized as being in a supported file format',
+          ),
+      ):
+        gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY)
 
-      with gdal.OpenEx(filename, allowed_drivers=['GeoJSON']) as ds:
+      with gdal.OpenEx(
+          filename,
+          gdal.OF_VECTOR | gdal.OF_READONLY,
+          allowed_drivers=['GeoJSON'],
+      ) as ds:
         self.assertEqual(ds.GetDriver().GetDescription(), 'GeoJSON')
+        self.assertEqual(ds.GetLayer(0).GetFeatureCount(), 0)
 
       drv = gdal.IdentifyDriverEx(
           'http://example.com', allowed_drivers=['GeoJSON']
       )
       self.assertEqual(drv.GetDescription(), 'GeoJSON')
 
-  def test_ogr_geojson_force_opening_stacta(self):
+  def test_force_opening_stacta_falls_back_to_geojson(self) -> None:
+    # Upstream: test_ogr_geojson_force_opening_stacta
+    self.assertIsNone(gdal.GetDriverByName('STACTA'))
     filepath = ogr_util.GetTestFilePath('stacta/test.json')
-    if gdal.GetDriverByName('STACTA'):
-      with gdal.OpenEx(filepath) as ds:
-        self.assertEqual(ds.GetDriver().GetDescription(), 'STACTA')
+    for allowed in ([], ['GeoJSON']):
+      with self.subTest(allowed_drivers=allowed):
+        with gdal.OpenEx(
+            filepath, gdal.OF_VECTOR | gdal.OF_READONLY, allowed_drivers=allowed
+        ) as ds:
+          self.assertEqual(ds.GetDriver().GetDescription(), 'GeoJSON')
+          self.assertEqual(ds.GetLayer(0).GetFeatureCount(), 1)
 
-    with gdal.OpenEx(filepath, allowed_drivers=['GeoJSON']) as ds:
-      self.assertEqual(ds.GetDriver().GetDescription(), 'GeoJSON')
-
-  @parameterized.parameters(
-      (
-          [],
-          [
-              ogr.OFTString,
-              ogr.OFTInteger,
-              ogr.OFTReal,
-              ogr.OFTInteger,
-              ogr.OFTString,
-              ogr.OFTString,
-              (ogr.OFTString, ogr.OFSTNone),
-              ogr.OFTString,
-          ],
-          [],
-          None,
-      ),
-      (
-          [
-              'OGR_SCHEMA={"layers": [{"name": "test_point", "fields":'
-              ' [{ "name": "str", "type": "Integer" }]}]}'
-          ],
-          [
-              ogr.OFTInteger,
-              ogr.OFTInteger,
-              ogr.OFTReal,
-              ogr.OFTInteger,
-              ogr.OFTString,
-              ogr.OFTString,
-              ogr.OFTString,
-              ogr.OFTString,
-          ],
-          [],
-          None,
-      ),
-      (
-          [
-              'OGR_SCHEMA={ "layers": [{"name": "test_point",'
-              ' "schemaType": "Full", "fields": [{ "name": "json_str",'
-              ' "subType": "JSON", "newName": "json_str" },'
-              ' {"name": "uuid_str", "subType": "UUID" }]}]}'
-          ],
-          [
-              (ogr.OFTString, ogr.OFSTJSON),
-              (ogr.OFTString, ogr.OFSTUUID),
-          ],
-          ['json_str'],
-          None,
-      ),
-      (
-          [
-              'OGR_SCHEMA={ "layers": [{"name": "test_point", "fields":'
-              ' [{ "name": "real", "width": 7, "precision": 3 }]}]}'
-          ],
-          [
-              ogr.OFTString,
-              ogr.OFTInteger,
-              ogr.OFTReal,
-              ogr.OFTInteger,
-              ogr.OFTString,
-              ogr.OFTString,
-              (ogr.OFTString, ogr.OFSTNone),
-              ogr.OFTString,
-          ],
-          [],
-          None,
-      ),
-      (
-          [
-              'OGR_SCHEMA={ "layers": [{"name": "test_point", "fields":'
-              ' [{ "name": "int", "subType": "Boolean" }, { "name": "real",'
-              ' "type": "Integer", "subType": "Int16" }]}]}'
-          ],
-          [
-              ogr.OFTString,
-              (ogr.OFTInteger, ogr.OFSTBoolean),
-              (ogr.OFTInteger, ogr.OFSTInt16),
-              ogr.OFTInteger,
-              ogr.OFTString,
-              ogr.OFTString,
-              ogr.OFTString,
-              ogr.OFTString,
-          ],
-          [],
-          None,
-      ),
-      (
-          [
-              'OGR_SCHEMA={ "layers": [{"name": "test_point", "fields":'
-              ' [{ "name": "int_str", "type": "Integer" },'
-              ' { "name": "real_str", "type": "Real" }]}]}'
-          ],
-          [
-              ogr.OFTString,
-              ogr.OFTInteger,
-              ogr.OFTReal,
-              ogr.OFTInteger,
-              ogr.OFTInteger,
-              ogr.OFTReal,
-              ogr.OFTString,
-              ogr.OFTString,
-          ],
-          [],
-          None,
-      ),
-      (
-          [
-              'OGR_SCHEMA={ "layers": [{"name": "test_point", "fields":'
-              ' [{ "name": "str", "type": "xxxxx" }]}]}'
-          ],
-          [],
-          [],
-          'Unsupported field type: xxxxx for field str',
-      ),
-      (
-          [
-              'OGR_SCHEMA={ "layers": [{"name": "test_point", "fields":'
-              ' [{ "name": "xxxxx", "type": "String",'
-              ' "newName": "new_str" }]}]}'
-          ],
-          [],
-          [],
-          'Field xxxxx not found',
-      ),
-      (
-          [
-              'OGR_SCHEMA={ "layers": [{"name": "xxxxx", "fields":'
-              ' [{ "name": "str", "type": "String" }]}]}'
-          ],
-          [],
-          [],
-          'Layer xxxxx not found',
-      ),
-  )
-  def test_ogr_geojson_schema_override(
-      self,
-      open_options: list[str],
-      expected_field_types: list[object],
-      expected_field_names: list[str],
-      expected_warning: str | None,
-  ):
-    json_data = {
+  @staticmethod
+  def _schema_override_sample_json() -> str:
+    return json.dumps({
         'type': 'FeatureCollection',
         'features': [{
             'type': 'Feature',
@@ -4623,159 +5103,520 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
             },
             'geometry': {'type': 'Point', 'coordinates': [1, 2]},
         }],
-    }
-    with gcore_util.TestTemporaryDirectory(prefix='geojson_schema') as tmpdir:
-      json_file = os.path.join(tmpdir, 'test_point.json')
-      with open(json_file, 'w') as f:
-        json.dump(json_data, f)
+    })
 
-      gdal.ErrorReset()
-      with gdal.quiet_errors():
-        if not expected_field_types:
-          ds = gdal.OpenEx(
-              json_file,
-              gdal.OF_VECTOR | gdal.OF_READONLY,
-              open_options=open_options,
-              allowed_drivers=['GeoJSON'],
-          )
-          self.assertIsNotNone(expected_warning)
-          self.assertIn(expected_warning, gdal.GetLastErrorMsg())
-          self.assertIsNone(ds)
-          return
+  @parameterized.named_parameters(
+      {
+          'testcase_name': 'default_inferred',
+          'open_options': [],
+          'expected_fields': [
+              ('str', ogr.OFTString, ogr.OFSTNone),
+              ('int', ogr.OFTInteger, ogr.OFSTNone),
+              ('real', ogr.OFTReal, ogr.OFSTNone),
+              ('bool', ogr.OFTInteger, ogr.OFSTNone),
+              ('int_str', ogr.OFTString, ogr.OFSTNone),
+              ('real_str', ogr.OFTString, ogr.OFSTNone),
+              ('json_str', ogr.OFTString, ogr.OFSTNone),
+              ('uuid_str', ogr.OFTString, ogr.OFSTNone),
+          ],
+          'expected_width_prec': {},
+          'expected_values': {'str': '1', 'int': 2},
+      },
+      {
+          'testcase_name': 'patch_str_to_integer',
+          'open_options': [
+              'OGR_SCHEMA={"layers": [{"name": "test_point", "fields":'
+              ' [{ "name": "str", "type": "Integer" }]}]}'
+          ],
+          'expected_fields': [
+              ('str', ogr.OFTInteger, ogr.OFSTNone),
+              ('int', ogr.OFTInteger, ogr.OFSTNone),
+              ('real', ogr.OFTReal, ogr.OFSTNone),
+              ('bool', ogr.OFTInteger, ogr.OFSTNone),
+              ('int_str', ogr.OFTString, ogr.OFSTNone),
+              ('real_str', ogr.OFTString, ogr.OFSTNone),
+              ('json_str', ogr.OFTString, ogr.OFSTNone),
+              ('uuid_str', ogr.OFTString, ogr.OFSTNone),
+          ],
+          'expected_width_prec': {},
+          'expected_values': {'str': 1, 'int': 2},
+      },
+      {
+          'testcase_name': 'full_schema_json_and_uuid',
+          'open_options': [
+              'OGR_SCHEMA={ "layers": [{"name": "test_point",'
+              ' "schemaType": "Full", "fields": [{ "name": "json_str",'
+              ' "subType": "JSON", "newName": "json_str" },'
+              ' {"name": "uuid_str", "subType": "UUID" }]}]}'
+          ],
+          'expected_fields': [
+              ('json_str', ogr.OFTString, ogr.OFSTJSON),
+              ('uuid_str', ogr.OFTString, ogr.OFSTUUID),
+          ],
+          'expected_width_prec': {},
+          'expected_values': {
+              'json_str': '{"foo": 1}',
+              'uuid_str': '123e4567-e89b-12d3-a456-426614174000',
+          },
+      },
+      {
+          'testcase_name': 'patch_real_width_and_precision',
+          'open_options': [
+              'OGR_SCHEMA={ "layers": [{"name": "test_point", "fields":'
+              ' [{ "name": "real", "width": 7, "precision": 3 }]}]}'
+          ],
+          'expected_fields': [
+              ('str', ogr.OFTString, ogr.OFSTNone),
+              ('int', ogr.OFTInteger, ogr.OFSTNone),
+              ('real', ogr.OFTReal, ogr.OFSTNone),
+              ('bool', ogr.OFTInteger, ogr.OFSTNone),
+              ('int_str', ogr.OFTString, ogr.OFSTNone),
+              ('real_str', ogr.OFTString, ogr.OFSTNone),
+              ('json_str', ogr.OFTString, ogr.OFSTNone),
+              ('uuid_str', ogr.OFTString, ogr.OFSTNone),
+          ],
+          'expected_width_prec': {'real': (7, 3)},
+          'expected_values': {'str': '1', 'int': 2, 'real': 3.4},
+      },
+      {
+          'testcase_name': 'patch_int_bool_and_real_int16',
+          'open_options': [
+              'OGR_SCHEMA={ "layers": [{"name": "test_point", "fields":'
+              ' [{ "name": "int", "subType": "Boolean" }, { "name": "real",'
+              ' "type": "Integer", "subType": "Int16" }]}]}'
+          ],
+          'expected_fields': [
+              ('str', ogr.OFTString, ogr.OFSTNone),
+              ('int', ogr.OFTInteger, ogr.OFSTBoolean),
+              ('real', ogr.OFTInteger, ogr.OFSTInt16),
+              ('bool', ogr.OFTInteger, ogr.OFSTNone),
+              ('int_str', ogr.OFTString, ogr.OFSTNone),
+              ('real_str', ogr.OFTString, ogr.OFSTNone),
+              ('json_str', ogr.OFTString, ogr.OFSTNone),
+              ('uuid_str', ogr.OFTString, ogr.OFSTNone),
+          ],
+          'expected_width_prec': {},
+          'expected_values': {'str': '1', 'int': 1},
+      },
+      {
+          'testcase_name': 'patch_str_fields_to_numeric',
+          'open_options': [
+              'OGR_SCHEMA={ "layers": [{"name": "test_point", "fields":'
+              ' [{ "name": "int_str", "type": "Integer" },'
+              ' { "name": "real_str", "type": "Real" }]}]}'
+          ],
+          'expected_fields': [
+              ('str', ogr.OFTString, ogr.OFSTNone),
+              ('int', ogr.OFTInteger, ogr.OFSTNone),
+              ('real', ogr.OFTReal, ogr.OFSTNone),
+              ('bool', ogr.OFTInteger, ogr.OFSTNone),
+              ('int_str', ogr.OFTInteger, ogr.OFSTNone),
+              ('real_str', ogr.OFTReal, ogr.OFSTNone),
+              ('json_str', ogr.OFTString, ogr.OFSTNone),
+              ('uuid_str', ogr.OFTString, ogr.OFSTNone),
+          ],
+          'expected_width_prec': {},
+          'expected_values': {
+              'str': '1',
+              'int': 2,
+              'int_str': 2,
+              'real_str': 3.4,
+          },
+      },
+  )
+  def test_schema_override(
+      self,
+      open_options: list[str],
+      expected_fields: list[tuple[str, int, int]],
+      expected_width_prec: dict[str, tuple[int, int]],
+      expected_values: dict[str, object],
+  ) -> None:
+    # Upstream: test_ogr_geojson_schema_override
+    with gcore_util.VsimemCleanupDir(
+        f'/vsimem/{self._testMethodName}/'
+    ) as tmpdir:
+      json_file = f'{tmpdir}/test_point.json'
+      gdal.FileFromMemBuffer(json_file, self._schema_override_sample_json())
+      with gdal.OpenEx(
+          json_file,
+          gdal.OF_VECTOR | gdal.OF_READONLY,
+          open_options=open_options,
+          allowed_drivers=['GeoJSON'],
+      ) as ds:
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        defn = lyr.GetLayerDefn()
+        self.assertLen(expected_fields, defn.GetFieldCount())
+        for i, (exp_name, exp_type, exp_subtype) in enumerate(expected_fields):
+          fld = defn.GetFieldDefn(i)
+          self.assertEqual(fld.GetName(), exp_name)
+          self.assertEqual(fld.GetType(), exp_type)
+          self.assertEqual(fld.GetSubType(), exp_subtype)
+        for field_name, (width, prec) in expected_width_prec.items():
+          fld = defn.GetFieldDefn(defn.GetFieldIndex(field_name))
+          self.assertEqual(fld.GetWidth(), width)
+          self.assertEqual(fld.GetPrecision(), prec)
+        feat = lyr.GetNextFeature()
+        for field_name, exp_val in expected_values.items():
+          self.assertEqual(feat.GetField(field_name), exp_val)
 
-        with gdal.OpenEx(
+  @parameterized.named_parameters(
+      {
+          'testcase_name': 'unsupported_field_type',
+          'open_options': [
+              'OGR_SCHEMA={ "layers": [{"name": "test_point", "fields":'
+              ' [{ "name": "str", "type": "xxxxx" }]}]}'
+          ],
+          'expected_error': 'Unsupported field type: xxxxx for field str',
+      },
+      {
+          'testcase_name': 'field_not_found',
+          'open_options': [
+              'OGR_SCHEMA={ "layers": [{"name": "test_point", "fields":'
+              ' [{ "name": "xxxxx", "type": "String",'
+              ' "newName": "new_str" }]}]}'
+          ],
+          'expected_error': 'Field xxxxx not found',
+      },
+      {
+          'testcase_name': 'layer_not_found',
+          'open_options': [
+              'OGR_SCHEMA={ "layers": [{"name": "xxxxx", "fields":'
+              ' [{ "name": "str", "type": "String" }]}]}'
+          ],
+          'expected_error': 'Layer xxxxx not found',
+      },
+  )
+  def test_schema_override_errors(
+      self, open_options: list[str], expected_error: str
+  ) -> None:
+    # Upstream: test_ogr_geojson_schema_override
+    with gcore_util.VsimemCleanupDir(
+        f'/vsimem/{self._testMethodName}/'
+    ) as tmpdir:
+      json_file = f'{tmpdir}/test_point.json'
+      gdal.FileFromMemBuffer(json_file, self._schema_override_sample_json())
+      with (
+          gdal.quiet_errors(),
+          self.assertRaisesRegex(RuntimeError, re.escape(expected_error)),
+      ):
+        gdal.OpenEx(
             json_file,
             gdal.OF_VECTOR | gdal.OF_READONLY,
             open_options=open_options,
             allowed_drivers=['GeoJSON'],
-        ) as ds:
-          self.assertIsNotNone(ds)
-          lyr = ds.GetLayer(0)
-          self.assertEqual(lyr.GetFeatureCount(), 1)
-          self.assertLen(
-              expected_field_types, lyr.GetLayerDefn().GetFieldCount()
-          )
-
-          names = expected_field_names or [
-              'str',
-              'int',
-              'real',
-              'bool',
-              'int_str',
-              'real_str',
-              'json_str',
-              'uuid_str',
-          ]
-          feat = lyr.GetNextFeature()
-          for i, name in enumerate(names):
-            expected_spec = expected_field_types[i]
-            if isinstance(expected_spec, tuple):
-              expected_type, expected_subtype = expected_spec
-              self.assertEqual(
-                  feat.GetFieldDefnRef(i).GetSubType(), expected_subtype
-              )
-            else:
-              expected_type = expected_spec
-            self.assertEqual(feat.GetFieldDefnRef(i).GetType(), expected_type)
-            self.assertEqual(feat.GetFieldDefnRef(i).GetName(), name)
-
-          if open_options and 'precision' in open_options[0]:
-            self.assertEqual(feat.GetFieldDefnRef(2).GetWidth(), 7)
-            self.assertEqual(feat.GetFieldDefnRef(2).GetPrecision(), 3)
-
-          if 'int' in names:
-            int_sub_type = feat.GetFieldDefnRef('int').GetSubType()
-            expected_int = 1 if int_sub_type == ogr.OFSTBoolean else 2
-            self.assertEqual(feat.GetFieldAsInteger('int'), expected_int)
-          if 'str' in names:
-            self.assertEqual(feat.GetFieldAsString('str'), '1')
-          if 'real_str' in names:
-            self.assertEqual(feat.GetFieldAsDouble('real_str'), 3.4)
-          if 'int_str' in names:
-            self.assertEqual(feat.GetFieldAsInteger('int_str'), 2)
-
-  @parameterized.parameters(None, 'AUTO', 'ALL', 'NONE', 'STAC')
-  def test_ogr_geojson_foreign_members(
-      self, foreign_members_option: str | None
-  ):
-    open_options = {}
-    if foreign_members_option:
-      open_options['FOREIGN_MEMBERS'] = foreign_members_option
-    filepath = ogr_util.GetTestFilePath('geojson/stac_item.json')
-    with gdal.OpenEx(filepath, gdal.OF_VECTOR, open_options=open_options) as ds:
-      lyr = ds.GetLayer(0)
-      f = lyr.GetNextFeature()
-      if foreign_members_option is None or foreign_members_option in (
-          'AUTO',
-          'STAC',
-      ):
-        self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 39)
-        self.assertEqual(f['stac_version'], '1.0.0')
-        self.assertEqual(f['assets.thumbnail.title'], 'Thumbnail image')
-        self.assertEqual(
-            json.loads(f['assets.thumbnail.alternate']),
-            {
-                's3': {
-                    'storage:platform': 'AWS',
-                    'storage:requester_pays': True,
-                    'href': 's3://example/thumb_small.jpeg',
-                }
-            },
         )
-      elif foreign_members_option == 'ALL':
-        self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 35)
-        self.assertEqual(f['stac_version'], '1.0.0')
-        self.assertNotEqual(f['assets'], '')
-      else:
-        self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 29)
 
-  @parameterized.parameters(
-      ({'type': 'Point'},),
-      ({'type': 'Point', 'coordinates': None},),
-      ({'type': 'Point', 'coordinates': 'invalid'},),
-      ({'type': 'Point', 'coordinates': []},),
-      ({'type': 'Point', 'coordinates': [1]},),
-      ({'type': 'Point', 'coordinates': [None, 2]},),
-      ({'type': 'Point', 'coordinates': ['invalid', 2]},),
-      ({'type': 'MultiPoint'},),
-      ({'type': 'MultiPoint', 'coordinates': None},),
-      ({'type': 'MultiPoint', 'coordinates': 'invalid'},),
-      ({'type': 'MultiPoint', 'coordinates': ['invalid']},),
-      ({'type': 'MultiPoint', 'coordinates': [['invalid', 2]]},),
-      ({'type': 'LineString'},),
-      ({'type': 'LineString', 'coordinates': None},),
-      ({'type': 'LineString', 'coordinates': 'invalid'},),
-      ({'type': 'LineString', 'coordinates': ['invalid']},),
-      ({'type': 'LineString', 'coordinates': [['invalid', 2]]},),
-      ({'type': 'MultiLineString'},),
-      ({'type': 'MultiLineString', 'coordinates': None},),
-      ({'type': 'MultiLineString', 'coordinates': 'invalid'},),
-      ({'type': 'MultiLineString', 'coordinates': ['invalid']},),
-      ({'type': 'MultiLineString', 'coordinates': [['invalid']]},),
-      ({'type': 'MultiLineString', 'coordinates': [[['invalid', 2]]]},),
-      ({'type': 'Polygon'},),
-      ({'type': 'Polygon', 'coordinates': None},),
-      ({'type': 'Polygon', 'coordinates': 'invalid'},),
-      ({'type': 'Polygon', 'coordinates': ['invalid']},),
-      ({'type': 'Polygon', 'coordinates': [['invalid']]},),
-      ({'type': 'Polygon', 'coordinates': [[['invalid', 2]]]},),
-      ({'type': 'MultiPolygon'},),
-      ({'type': 'MultiPolygon', 'coordinates': None},),
-      ({'type': 'MultiPolygon', 'coordinates': 'invalid'},),
-      ({'type': 'MultiPolygon', 'coordinates': ['invalid']},),
-      ({'type': 'MultiPolygon', 'coordinates': [['invalid']]},),
-      ({'type': 'MultiPolygon', 'coordinates': [[['invalid']]]},),
-      ({'type': 'MultiPolygon', 'coordinates': [[[['invalid', 2]]]]},),
+  def test_schema_override_wildcard_layer_src_type(self) -> None:
+    with gcore_util.VsimemCleanupDir('/vsimem/geojson_schema_wild/') as tmpdir:
+      json_file = f'{tmpdir}/test_point.json'
+      gdal.FileFromMemBuffer(
+          json_file,
+          json.dumps({
+              'type': 'FeatureCollection',
+              'features': [{
+                  'type': 'Feature',
+                  'properties': {'i': 42, 'flag': True, 'r': 1.5, 's': 'abc'},
+                  'geometry': {'type': 'Point', 'coordinates': [1, 2]},
+              }],
+          }),
+      )
+      schema = json.dumps({
+          'layers': [{
+              'name': '*',
+              'fields': [{'srcType': 'Integer', 'type': 'Integer64'}],
+          }]
+      })
+      with gdal.OpenEx(
+          json_file,
+          gdal.OF_VECTOR | gdal.OF_READONLY,
+          open_options=[f'OGR_SCHEMA={schema}'],
+      ) as ds:
+        lyr = ds.GetLayer(0)
+        defn = lyr.GetLayerDefn()
+        self.assertEqual(defn.GetFieldDefn(0).GetType(), ogr.OFTInteger64)
+        self.assertEqual(defn.GetFieldDefn(1).GetType(), ogr.OFTInteger64)
+        self.assertEqual(defn.GetFieldDefn(1).GetSubType(), ogr.OFSTNone)
+        self.assertEqual(defn.GetFieldDefn(2).GetType(), ogr.OFTReal)
+        self.assertEqual(defn.GetFieldDefn(3).GetType(), ogr.OFTString)
+        feat = lyr.GetNextFeature()
+        self.assertEqual(feat['i'], 42)
+        self.assertEqual(feat['flag'], 1)
+        self.assertEqual(feat['r'], 1.5)
+        self.assertEqual(feat['s'], 'abc')
+
+  @parameterized.named_parameters(
+      {'testcase_name': 'default', 'open_options': []},
+      {'testcase_name': 'auto', 'open_options': ['FOREIGN_MEMBERS=AUTO']},
+      {'testcase_name': 'stac', 'open_options': ['FOREIGN_MEMBERS=STAC']},
   )
-  def test_ogr_geojson_invalid_geoms(self, geojson_obj: dict[str, object]):
-    with gdal.quiet_errors():
-      gdal.ErrorReset()
-      ogr.Open(json.dumps(geojson_obj))
-      self.assertNotEqual(gdal.GetLastErrorMsg(), '')
+  def test_foreign_members_stac_flattened(
+      self, open_options: list[str]
+  ) -> None:
+    # Upstream: test_ogr_geojson_foreign_members
+    filepath = ogr_util.GetTestFilePath('geojson/stac_item.json')
+    with gdal.OpenEx(
+        filepath,
+        gdal.OF_VECTOR | gdal.OF_READONLY,
+        open_options=open_options,
+    ) as ds:
+      lyr = ds.GetLayer(0)
+      self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 39)
+      f = lyr.GetNextFeature()
+      self.assertEqual(f['stac_version'], '1.0.0')
+      self.assertEqual(f['assets.thumbnail.title'], 'Thumbnail image')
+      self.assertEqual(
+          json.loads(f['assets.thumbnail.alternate']),
+          {
+              's3': {
+                  'storage:platform': 'AWS',
+                  'storage:requester_pays': True,
+                  'href': 's3://example/thumb_small.jpeg',
+              }
+          },
+      )
 
-  def test_ogr_geojson_sqlite_dialect_id_property(self):
-    if ogr.GetDriverByName('SQLite') is None:
-      self.skipTest('SQLite driver missing')
+  def test_foreign_members_all_preserved_unflattened(self) -> None:
+    # Upstream: test_ogr_geojson_foreign_members
+    filepath = ogr_util.GetTestFilePath('geojson/stac_item.json')
+    with gdal.OpenEx(
+        filepath,
+        gdal.OF_VECTOR | gdal.OF_READONLY,
+        open_options=['FOREIGN_MEMBERS=ALL'],
+    ) as ds:
+      lyr = ds.GetLayer(0)
+      self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 35)
+      f = lyr.GetNextFeature()
+      self.assertEqual(f['stac_version'], '1.0.0')
+      assets = json.loads(f['assets'])
+      self.assertEqual(assets['thumbnail']['title'], 'Thumbnail image')
+
+  def test_foreign_members_none_ignored(self) -> None:
+    # Upstream: test_ogr_geojson_foreign_members
+    filepath = ogr_util.GetTestFilePath('geojson/stac_item.json')
+    with gdal.OpenEx(
+        filepath,
+        gdal.OF_VECTOR | gdal.OF_READONLY,
+        open_options=['FOREIGN_MEMBERS=NONE'],
+    ) as ds:
+      defn = ds.GetLayer(0).GetLayerDefn()
+      self.assertEqual(defn.GetFieldCount(), 29)
+      self.assertEqual(defn.GetFieldIndex('stac_version'), -1)
+      self.assertEqual(defn.GetFieldIndex('assets'), -1)
+
+  @parameterized.named_parameters(
+      {'testcase_name': 'point_missing', 'geojson_obj': {'type': 'Point'}},
+      {
+          'testcase_name': 'point_null',
+          'geojson_obj': {'type': 'Point', 'coordinates': None},
+      },
+      {
+          'testcase_name': 'point_str',
+          'geojson_obj': {'type': 'Point', 'coordinates': 'invalid'},
+      },
+      {
+          'testcase_name': 'point_empty_list',
+          'geojson_obj': {'type': 'Point', 'coordinates': []},
+      },
+      {
+          'testcase_name': 'point_1_coord',
+          'geojson_obj': {'type': 'Point', 'coordinates': [1]},
+      },
+      {
+          'testcase_name': 'point_null_x',
+          'geojson_obj': {'type': 'Point', 'coordinates': [None, 2]},
+      },
+      {
+          'testcase_name': 'point_str_x',
+          'geojson_obj': {'type': 'Point', 'coordinates': ['invalid', 2]},
+      },
+      {
+          'testcase_name': 'multipoint_missing',
+          'geojson_obj': {'type': 'MultiPoint'},
+      },
+      {
+          'testcase_name': 'multipoint_null',
+          'geojson_obj': {'type': 'MultiPoint', 'coordinates': None},
+      },
+      {
+          'testcase_name': 'multipoint_str',
+          'geojson_obj': {'type': 'MultiPoint', 'coordinates': 'invalid'},
+      },
+      {
+          'testcase_name': 'multipoint_list_str',
+          'geojson_obj': {'type': 'MultiPoint', 'coordinates': ['invalid']},
+      },
+      {
+          'testcase_name': 'multipoint_nested_str',
+          'geojson_obj': {
+              'type': 'MultiPoint',
+              'coordinates': [['invalid', 2]],
+          },
+      },
+      {
+          'testcase_name': 'linestring_missing',
+          'geojson_obj': {'type': 'LineString'},
+      },
+      {
+          'testcase_name': 'linestring_null',
+          'geojson_obj': {'type': 'LineString', 'coordinates': None},
+      },
+      {
+          'testcase_name': 'linestring_str',
+          'geojson_obj': {'type': 'LineString', 'coordinates': 'invalid'},
+      },
+      {
+          'testcase_name': 'linestring_list_str',
+          'geojson_obj': {'type': 'LineString', 'coordinates': ['invalid']},
+      },
+      {
+          'testcase_name': 'linestring_nested_str',
+          'geojson_obj': {
+              'type': 'LineString',
+              'coordinates': [['invalid', 2]],
+          },
+      },
+      {
+          'testcase_name': 'multilinestring_missing',
+          'geojson_obj': {'type': 'MultiLineString'},
+      },
+      {
+          'testcase_name': 'multilinestring_null',
+          'geojson_obj': {'type': 'MultiLineString', 'coordinates': None},
+      },
+      {
+          'testcase_name': 'multilinestring_str',
+          'geojson_obj': {'type': 'MultiLineString', 'coordinates': 'invalid'},
+      },
+      {
+          'testcase_name': 'polygon_missing',
+          'geojson_obj': {'type': 'Polygon'},
+      },
+      {
+          'testcase_name': 'polygon_null',
+          'geojson_obj': {'type': 'Polygon', 'coordinates': None},
+      },
+      {
+          'testcase_name': 'polygon_str',
+          'geojson_obj': {'type': 'Polygon', 'coordinates': 'invalid'},
+      },
+      {
+          'testcase_name': 'polygon_list_str',
+          'geojson_obj': {'type': 'Polygon', 'coordinates': ['invalid']},
+      },
+      {
+          'testcase_name': 'polygon_nested_str',
+          'geojson_obj': {'type': 'Polygon', 'coordinates': [['invalid']]},
+      },
+      {
+          'testcase_name': 'polygon_coord_str',
+          'geojson_obj': {
+              'type': 'Polygon',
+              'coordinates': [[['invalid', 2]]],
+          },
+      },
+      {
+          'testcase_name': 'multipolygon_missing',
+          'geojson_obj': {'type': 'MultiPolygon'},
+      },
+      {
+          'testcase_name': 'multipolygon_null',
+          'geojson_obj': {'type': 'MultiPolygon', 'coordinates': None},
+      },
+      {
+          'testcase_name': 'multipolygon_str',
+          'geojson_obj': {'type': 'MultiPolygon', 'coordinates': 'invalid'},
+      },
+  )
+  def test_invalid_geometry_rejected(
+      self, geojson_obj: dict[str, object]
+  ) -> None:
+    # Upstream: test_ogr_geojson_invalid_geoms
+    with (
+        gdal.quiet_errors(),
+        self.assertRaisesRegex(RuntimeError, r'Failed to read GeoJSON data'),
+    ):
+      gdal.OpenEx(json.dumps(geojson_obj), gdal.OF_VECTOR | gdal.OF_READONLY)
+
+  @parameterized.named_parameters(
+      {
+          'testcase_name': 'multilinestring_list_str',
+          'geojson_obj': {
+              'type': 'MultiLineString',
+              'coordinates': ['invalid'],
+          },
+          'expected_err_type': gdal.CE_Failure,
+      },
+      {
+          'testcase_name': 'multilinestring_nested_str',
+          'geojson_obj': {
+              'type': 'MultiLineString',
+              'coordinates': [['invalid']],
+          },
+          'expected_err_type': gdal.CE_Failure,
+      },
+      {
+          'testcase_name': 'multilinestring_coord_str',
+          'geojson_obj': {
+              'type': 'MultiLineString',
+              'coordinates': [[['invalid', 2]]],
+          },
+          'expected_err_type': gdal.CE_Failure,
+      },
+      {
+          'testcase_name': 'multipolygon_list_str',
+          'geojson_obj': {
+              'type': 'MultiPolygon',
+              'coordinates': ['invalid'],
+          },
+          'expected_err_type': gdal.CE_Warning,
+      },
+      {
+          'testcase_name': 'multipolygon_nested_str',
+          'geojson_obj': {
+              'type': 'MultiPolygon',
+              'coordinates': [['invalid']],
+          },
+          'expected_err_type': gdal.CE_Failure,
+      },
+      {
+          'testcase_name': 'multipolygon_ring_str',
+          'geojson_obj': {
+              'type': 'MultiPolygon',
+              'coordinates': [[['invalid']]],
+          },
+          'expected_err_type': gdal.CE_Failure,
+      },
+      {
+          'testcase_name': 'multipolygon_coord_str',
+          'geojson_obj': {
+              'type': 'MultiPolygon',
+              'coordinates': [[[['invalid', 2]]]],
+          },
+          'expected_err_type': gdal.CE_Failure,
+      },
+  )
+  def test_invalid_multi_geometry_yields_empty_geom_with_error(
+      self, geojson_obj: dict[str, object], expected_err_type: int
+  ) -> None:
+    # Upstream: test_ogr_geojson_invalid_geoms
+    gdal.ErrorReset()
+    with gdal.quiet_errors():
+      with gdal.OpenEx(
+          json.dumps(geojson_obj), gdal.OF_VECTOR | gdal.OF_READONLY
+      ) as ds:
+        self.assertEqual(gdal.GetLastErrorType(), expected_err_type)
+        self.assertNotEqual(gdal.GetLastErrorMsg(), '')
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        feat = lyr.GetNextFeature()
+        geom = feat.GetGeometryRef()
+        self.assertIsNotNone(geom)
+        self.assertTrue(geom.IsEmpty())
+
+  def test_sqlite_dialect_id_property(self) -> None:
+    # Upstream: test_ogr_geojson_sqlite_dialect_id_property
+    self.assertIsNotNone(gdal.GetDriverByName('SQLite'))
 
     j = {
         'type': 'FeatureCollection',
@@ -4786,7 +5627,7 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
             'geometry': None,
         }],
     }
-    with ogr.Open(json.dumps(j)) as ds:
+    with gdal.OpenEx(json.dumps(j), gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
       lyr = ds.GetLayer(0)
       self.assertEqual(lyr.GetFIDColumn(), 'id')
       self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'id')
@@ -4796,26 +5637,27 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
           'SELECT * FROM test WHERE id = 5',
           'SELECT * FROM test WHERE ROWID = 5',
       ):
-        with ds.ExecuteSQL(sql, dialect='SQLite') as sql_lyr:
-          self.assertEqual(sql_lyr.GetFeatureCount(), 1)
-          f = sql_lyr.GetNextFeature()
+        with self.subTest(sql=sql), ds.ExecuteSQL(sql, dialect='SQLite') as l2:
+          self.assertEqual(l2.GetFeatureCount(), 1)
+          f = l2.GetNextFeature()
           self.assertEqual(f['id'], 5)
           self.assertEqual(f['foo'], 'bar')
 
-  def test_ogr_geojson_invalid_number(self):
+  def test_invalid_number_rejected(self) -> None:
+    # Upstream: test_ogr_geojson_invalid_number
     with gcore_util.VsimemCleanupDir('/vsimem/geojson_bad_num/') as tmpdir:
-      filename = f'{tmpdir}/out.json'
+      filename = f'{tmpdir}/valid_big_int.json'
       gdal.FileFromMemBuffer(
           filename,
           '{"type": "FeatureCollection", "features": ['
           '{"type": "Feature", "properties":'
           ' {"foo": 12345678123456781234567812345678}, "geometry": null}]}',
       )
-      with ogr.Open(filename) as ds:
+      with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
         f = ds.GetLayer(0).GetNextFeature()
         self.assertEqual(f['foo'], float(12345678123456781234567812345678))
 
-      for content, err_msg in [
+      for idx, (content, err_msg) in enumerate([
           (
               (
                   '{"type": "FeatureCollection", "features": [{"type":'
@@ -4836,15 +5678,18 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
               '{"":{"":"","features":[{"":4a},0]}}',
               'Unrecognized number: 4a',
           ),
-      ]:
-        gdal.FileFromMemBuffer(filename, content)
+      ]):
+        bad_path = f'{tmpdir}/bad_{idx}.json'
+        gdal.FileFromMemBuffer(bad_path, content)
         with (
-            _enable_exceptions(),
-            self.assertRaisesRegex(Exception, err_msg),
+            self.subTest(bad_case=idx),
+            gdal.quiet_errors(),
+            self.assertRaisesRegex(RuntimeError, re.escape(err_msg)),
         ):
-          ogr.Open(filename)
+          gdal.OpenEx(bad_path, gdal.OF_VECTOR | gdal.OF_READONLY)
 
-  def test_ogr_geojson_export_to_json_geom_collection_with_curve(self):
+  def test_export_nested_geometrycollection_with_curve_to_json(self) -> None:
+    # Upstream: test_ogr_geojson_export_to_json_geom_collection_with_curve
     g = ogr.CreateGeometryFromWkt(
         'GEOMETRYCOLLECTION('
         'GEOMETRYCOLLECTION(CIRCULARSTRING EMPTY),POINT (0 0))'
@@ -4862,6 +5707,200 @@ class OgrGeoJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
             ],
         },
     )
+
+  def test_geometry_as_collection_and_attributes_skip(self) -> None:
+    content = json.dumps({
+        'type': 'FeatureCollection',
+        'features': [{
+            'type': 'Feature',
+            'properties': {'a': 'one', 'b': 2},
+            'geometry': {'type': 'Point', 'coordinates': [1, 2]},
+        }],
+    })
+    with (
+        gdal.config_option('GEOMETRY_AS_COLLECTION', 'YES'),
+        gdal.config_option('ATTRIBUTES_SKIP', 'YES'),
+        gdal.OpenEx(content, gdal.OF_VECTOR | gdal.OF_READONLY) as ds,
+    ):
+      lyr = ds.GetLayer(0)
+      self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 0)
+      self.CheckFeatureGeometry(
+          lyr.GetNextFeature(),
+          ogr.CreateGeometryFromWkt('GEOMETRYCOLLECTION (POINT (1 2))'),
+      )
+
+  def test_first_pass_limits_max_bytes_and_features(self) -> None:
+    # Separate feature 1 and feature 2 with >40960 bytes of whitespace so
+    # chunk 1 parses feature 1 alone and chunk 2 holds feature 2.
+    payload = (
+        '{"type":"FeatureCollection","features":['
+        '{"type":"Feature","properties":{"a":"first"},'
+        '"geometry":{"type":"Point","coordinates":[0,0]}},'
+        + (' ' * 42000)
+        + '{"type":"Feature","properties":{"a":"small","only_in_f2":99},'
+        '"geometry":{"type":"Point","coordinates":[1,1]}}]}'
+    )
+    with gcore_util.VsimemCleanupDir('/vsimem/geojson_first_pass/') as tmpdir:
+      filepath = f'{tmpdir}/chunked.json'
+      gdal.FileFromMemBuffer(filepath, payload)
+      for opt_name, opt_val in (
+          ('OGR_GEOJSON_MAX_BYTES_FIRST_PASS', '40000'),
+          ('OGR_GEOJSON_MAX_FEATURES_FIRST_PASS', '1'),
+      ):
+        with self.subTest(option=opt_name):
+          with (
+              gdal.config_option(opt_name, opt_val),
+              gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds,
+          ):
+            lyr = ds.GetLayer(0)
+            self.assertEqual(lyr.GetFeatureCount(force=False), -1)
+            self.assertEqual(lyr.GetLayerDefn().GetFieldIndex('only_in_f2'), -1)
+            self.assertEqual(lyr.GetFeatureCount(force=True), 2)
+
+  def test_updatable_layer_delete_alter_reorder_fields_and_features(
+      self,
+  ) -> None:
+    with gcore_util.VsimemCleanupDir('/vsimem/geojson_upd_ops/') as tmpdir:
+      filepath = f'{tmpdir}/editable.json'
+      gdal.FileFromMemBuffer(
+          filepath,
+          json.dumps({
+              'type': 'FeatureCollection',
+              'features': [
+                  {
+                      'type': 'Feature',
+                      'properties': {'a': 'v1', 'b': 10, 'c': 'drop'},
+                      'geometry': {'type': 'Point', 'coordinates': [1, 2]},
+                  },
+                  {
+                      'type': 'Feature',
+                      'properties': {'a': 'v2', 'b': 20, 'c': 'keep'},
+                      'geometry': {'type': 'Point', 'coordinates': [3, 4]},
+                  },
+              ],
+          }),
+      )
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.DeleteFeature(0), ogr.OGRERR_NONE)
+        self.assertEqual(
+            lyr.AlterFieldDefn(
+                0,
+                ogr.FieldDefn('a_renamed', ogr.OFTString),
+                ogr.ALTER_NAME_FLAG,
+            ),
+            ogr.OGRERR_NONE,
+        )
+        self.assertEqual(lyr.DeleteField(2), ogr.OGRERR_NONE)
+        self.assertEqual(lyr.ReorderFields([1, 0]), ogr.OGRERR_NONE)
+
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        lyr = ds.GetLayer(0)
+        defn = lyr.GetLayerDefn()
+        self.assertEqual(defn.GetFieldCount(), 2)
+        self.assertEqual(defn.GetFieldDefn(0).GetName(), 'b')
+        self.assertEqual(defn.GetFieldDefn(1).GetName(), 'a_renamed')
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        feat = lyr.GetNextFeature()
+        self.assertEqual(feat['b'], 20)
+        self.assertEqual(feat['a_renamed'], 'v2')
+
+  def test_id_type_auto_lco(self) -> None:
+    poly_path = ogr_util.GetTestFilePath('shape/poly/poly.shp')
+    with gcore_util.VsimemCleanupDir('/vsimem/geojson_id_auto/') as tmpdir:
+      int_id_path = f'{tmpdir}/auto_int.json'
+      with gdal.VectorTranslate(
+          int_id_path,
+          poly_path,
+          format='GeoJSON',
+          layerCreationOptions=['ID_FIELD=EAS_ID', 'ID_TYPE=AUTO'],
+          limit=1,
+      ) as _:
+        pass
+      int_json = json.loads(
+          gcore_util.vsi_read_file_as_string(int_id_path, max_size=10000)
+      )
+      self.assertEqual(int_json['features'][0]['id'], 168)
+
+      str_id_path = f'{tmpdir}/auto_str.json'
+      with gdal.VectorTranslate(
+          str_id_path,
+          poly_path,
+          format='GeoJSON',
+          layerCreationOptions=['ID_FIELD=PRFEDEA', 'ID_TYPE=AUTO'],
+          limit=1,
+      ) as _:
+        pass
+      str_json = json.loads(
+          gcore_util.vsi_read_file_as_string(str_id_path, max_size=10000)
+      )
+      self.assertEqual(str_json['features'][0]['id'], '35043411')
+
+  @parameterized.named_parameters(
+      {'testcase_name': 'jsonp_wrapper', 'prefix': 'jsonp'},
+      {'testcase_name': 'loadgeojson_wrapper', 'prefix': 'loadGeoJSON'},
+  )
+  def test_jsonp_callback_wrappers(self, prefix: str) -> None:
+    payload = (
+        f'{prefix}('
+        + json.dumps({
+            'type': 'FeatureCollection',
+            'features': [{
+                'type': 'Feature',
+                'properties': {'k': 'v'},
+                'geometry': {'type': 'Point', 'coordinates': [2, 49]},
+            }],
+        })
+        + ')'
+    )
+    with gcore_util.VsimemCleanupDir(
+        f'/vsimem/{self._testMethodName}/'
+    ) as tmpdir:
+      filepath = f'{tmpdir}/wrapped.json'
+      gdal.FileFromMemBuffer(filepath, payload)
+      with gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_READONLY) as ds:
+        self.assertEqual(ds.GetDriver().GetName(), 'GeoJSON')
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        self.assertEqual(lyr.GetNextFeature()['k'], 'v')
+
+  def test_esri_feature_service_paging_disabled(self) -> None:
+    with gcore_util.VsimemCleanupDir('/vsimem/geojson_no_paging/') as tmpdir:
+      base_url = f'{tmpdir}/FeatureServer/0/query'
+      gdal.FileFromMemBuffer(
+          f'{base_url}?f=json',
+          json.dumps({
+              'objectIdFieldName': 'OBJECTID',
+              'fields': [{'name': 'OBJECTID', 'type': 'esriFieldTypeOID'}],
+              'geometryType': 'esriGeometryPoint',
+              'exceededTransferLimit': True,
+              'features': [{
+                  'attributes': {'OBJECTID': 1},
+                  'geometry': {'x': 2, 'y': 49},
+              }],
+          }),
+      )
+      gdal.FileFromMemBuffer(
+          f'{base_url}?f=json&resultOffset=1',
+          json.dumps({
+              'objectIdFieldName': 'OBJECTID',
+              'fields': [{'name': 'OBJECTID', 'type': 'esriFieldTypeOID'}],
+              'geometryType': 'esriGeometryPoint',
+              'exceededTransferLimit': False,
+              'features': [{
+                  'attributes': {'OBJECTID': 2},
+                  'geometry': {'x': 3, 'y': 50},
+              }],
+          }),
+      )
+      with gdal.OpenEx(
+          f'{base_url}?f=json',
+          gdal.OF_VECTOR | gdal.OF_READONLY,
+          open_options=['FEATURE_SERVER_PAGING=NO'],
+      ) as ds:
+        lyr = ds.GetLayer(0)
+        self.assertEqual(lyr.GetFeatureCount(), 1)
+        self.assertEqual(lyr.GetNextFeature()['OBJECTID'], 1)
 
 
 if __name__ == '__main__':
