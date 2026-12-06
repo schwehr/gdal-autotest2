@@ -25,7 +25,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <span>  // NOLINT
 #include <string_view>
 #include <vector>
@@ -512,7 +511,7 @@ TEST(EncodeTest, StreamingOneByteAtATimeAndPartialRsiFlush) {
   // 3 partial samples) to test:
   //   - m_get_rsi_resumable waiting on avail_in = 1
   //   - m_flush_block_resumable with avail_out = 1 (direct_out = 0)
-  //   - switching between buffered and direct_out within the same stream
+  //   - resuming m_get_rsi_resumable mid-RSI across AEC_NO_FLUSH calls
   //   - partial final RSI padding on AEC_FLUSH (i % block_size != 0)
   std::vector<uint8_t> input(27);
   for (size_t i = 0; i < input.size(); ++i) {
@@ -554,8 +553,11 @@ TEST(EncodeTest, StreamingOneByteAtATimeAndPartialRsiFlush) {
     }
   }
 
-  // 2. Stop mid-RSI with generous avail_out (triggers post-FSM
-  // if (state->direct_out) flush on aec_encode() exit).
+  // 2. Feed the remaining 7 samples mid-RSI with avail_out > cds_len. Because
+  // step 1 left state->mode in m_get_rsi_resumable() (in_pos = 16..19) and
+  // 11 samples < 16-sample RSI, m_get_rsi_resumable() exits directly without
+  // reaching m_get_block() / init_output(); direct_out stays 0 and 0 bytes
+  // are emitted (VerifyRoundTrip() already exercises the direct_out exit path).
   enc.next_in = input.data() + in_pos;
   enc.avail_in = input.size() - in_pos;
   enc.next_out = out_chunk.data();

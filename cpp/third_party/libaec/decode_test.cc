@@ -28,7 +28,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <span>    // NOLINT
 #include <thread>  // NOLINT
@@ -361,7 +360,7 @@ TEST(DecodeTest, FlushCoversAllOutputFormattersAndPostprocessing) {
 
   // 3. 16-bit LSB/MSB, 24-bit 3-byte LSB/MSB, and 32-bit LSB/MSB formatters.
   constexpr size_t kSamples = 16;
-  auto test_width = [kSamples](unsigned int bits, size_t bps,
+  auto test_width = [](unsigned int bits, size_t bps,
                                unsigned int flags) {
     std::vector<uint8_t> data(kSamples * bps);
     const bool msb = (flags & AEC_DATA_MSB) != 0;
@@ -502,9 +501,9 @@ TEST(DecodeTest, SlowPathOneByteInOneSampleOutCoversAllStates) {
   // m_se_decode pause between odd/even pair outputs by using exact 1-sample
   // avail_out chunks on 8-bit unpreprocessed data (including large FS).
   constexpr auto kEightBit = std::to_array<uint8_t>({
-      0, 1, 0, 1, 0, 1, 0, 1,  // SE (ref=0, pair outputs alternate)
-      0, 0, 0, 0, 0, 0, 0, 1,  // Split k == 0
-      4, 5, 4, 5, 6, 7, 4, 5,  // Split k == 1
+      1, 0, 1, 0, 1, 0, 1, 0,  // SE (ref=0, pair outputs alternate)
+      0, 1, 0, 1, 0, 1, 0, 1,  // Split k == 0
+      2, 3, 2, 3, 2, 3, 2, 3,  // Split k == 1
   });
   const auto enc8 = EncodeBuffer(8, 8, 3, 0, kEightBit);
   VerifySlowDecode(8, 8, 3, 0, 1, enc8, kEightBit);
@@ -797,7 +796,8 @@ TEST(DecodeTest, RejectsCorruptStreamsAndTinyOutputBuffers) {
   }
 
   // 4. Premature EOF inside direct_get_fs (>7 bytes left all zeros, then <7
-  // bytes remain) returns cleanly without OOB reads.
+  // bytes remain) rejects the truncated binary part with AEC_DATA_ERROR without
+  // OOB reads.
   {
     BitWriter writer;
     writer.WriteBits(0b010,
@@ -816,7 +816,7 @@ TEST(DecodeTest, RejectsCorruptStreamsAndTinyOutputBuffers) {
     dec.avail_in = zero_fs.size();
     dec.next_out = out.data();
     dec.avail_out = out.size();
-    EXPECT_EQ(AEC_OK, aec_buffer_decode(&dec));
+    EXPECT_EQ(AEC_DATA_ERROR, aec_buffer_decode(&dec));
   }
 
   // 5. Partial avail_out smaller than bytes_per_sample (1 byte on 16-bit

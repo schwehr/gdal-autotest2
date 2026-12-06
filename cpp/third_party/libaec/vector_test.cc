@@ -21,7 +21,6 @@
 //   https://gitlab.dkrz.de/k202009/libaec/-/blob/main/src/vector.h
 
 #include <cstddef>
-#include <cstdlib>
 #include <memory>
 #include <span>  // NOLINT
 #include <vector>
