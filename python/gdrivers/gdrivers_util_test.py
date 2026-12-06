@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,53 +20,50 @@ import contextlib
 import json
 import os
 import unittest
+from unittest import mock
 
-import mock
 from osgeo import gdal
-from autotest2.gdrivers import gdrivers_util
+
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 
-class DriversTest(unittest.TestCase):
+class DriversTest(gdaltest.TestCase):
 
   def testHasDrivers(self):
     """Have at least one driver."""
     self.assertTrue(gdrivers_util.drivers)
 
 
-class GdriversDataTest(unittest.TestCase):
+class GdriversDataTest(gdaltest.TestCase):
 
   def testFindFile(self):
-    filepath = gdrivers_util.GetTestFilePath('byte.jp2')
+    filepath = gdrivers_util.GetTestFilePath('jpeg2k/byte.jp2')
     self.assertTrue(os.path.isfile(filepath), 'File missing: ' + filepath)
 
 
-class ConfigContextManagerTest(unittest.TestCase):
+class ConfigContextManagerTest(gdaltest.TestCase):
 
   def testWithInitialValue(self):
     gdal.SetConfigOption('NONSENSE', '1')
-    with gdrivers_util.ConfigOption('NONSENSE', '2'):
+    with gdal.config_option('NONSENSE', '2'):
       self.assertEqual(gdal.GetConfigOption('NONSENSE'), '2')
     self.assertEqual(gdal.GetConfigOption('NONSENSE'), '1')
 
   def testNoInitialValue(self):
     option = 'THIS DOES NOT EXIST'
-    with gdrivers_util.ConfigOption(option, '3'):
+    with gdal.config_option(option, '3'):
       self.assertEqual(gdal.GetConfigOption(option), '3')
     self.assertIsNone(gdal.GetConfigOption(option))
-
-  def testNoInitialValueWithDefault(self):
-    option = 'ALSO DOES NOT EXIST'
-    with gdrivers_util.ConfigOption(option, '4', '5'):
-      self.assertEqual(gdal.GetConfigOption(option), '4')
-    self.assertEqual(gdal.GetConfigOption(option), '5')
 
 
 class DriverTest(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
+  def setUp(self):  # pyrefly: ignore[bad-override]
     drivers = gdrivers_util.drivers
     driver = 'aaigrid' if 'aaigrid' in drivers else drivers[0]
-    super(DriverTest, self).setUp(driver, '.dummy.ext')
+    super().setUp(driver, '.dummy.ext')
 
   def testCheckDriver(self):
     self.driver_name = 'junk'
@@ -83,20 +79,21 @@ class DriverTest(gdrivers_util.DriverTestCase):
       self.assertRaises(AssertionError, self.CheckOpen, filepath)
 
   def testCheckGeoTransform(self):
-    class DummySrc(object):
+
+    class DummySrc:
 
       def GetGeoTransform(self):
         return tuple(range(6))
 
-    self.src = DummySrc()
+    self.src = DummySrc()  # pyrefly: ignore[bad-assignment]
     self.assertRaises(AssertionError, self.CheckGeoTransform, (1, 3))
     self.assertRaises(AssertionError, self.CheckGeoTransform, [1, 3] * 7)
 
     gt = list(range(6))
     self.CheckGeoTransform(gt)
-    gt[4] = 4.0000001
+    gt[4] = 4.0000001  # pyrefly: ignore[unsupported-operation]
     self.CheckGeoTransform(gt)
-    gt[4] = 4.2
+    gt[4] = 4.2  # pyrefly: ignore[unsupported-operation]
     self.assertRaises(AssertionError, self.CheckGeoTransform, gt)
 
   def testCheckBand(self):
@@ -124,7 +121,7 @@ class DriverTest(gdrivers_util.DriverTestCase):
 
 
 @contextlib.contextmanager
-def TempRemoveEnv(key):
+def TempRemoveEnv(key: str):
   original = os.getenv(key)
   os.environ.pop(key, None)
 
@@ -135,7 +132,7 @@ def TempRemoveEnv(key):
       os.environ[key] = original
 
 
-class OtherFunctionsTest(unittest.TestCase):
+class OtherFunctionsTest(gdaltest.TestCase):
 
   def testGetExtentField(self):
     self.assertEqual(
@@ -168,18 +165,17 @@ class OtherFunctionsTest(unittest.TestCase):
     filename_exists = 'ignore_me.txt'
     data = 'Sample write to ' + undeclared
     gdrivers_util.MaybeWriteOutputFile(filename_exists, data)
-    self.assertEqual(
-        data,
-        open(os.path.join(os.getenv(undeclared),
-                          filename_exists)).read())
+    with open(os.path.join(os.getenv(undeclared), filename_exists)) as f:  # pyrefly: ignore[no-matching-overload]
+      self.assertEqual(data, f.read())
 
     # Verify that nothing is written if we unset the environment variable
     # and try writing.
-    filepath_noexist = os.path.join(os.getenv(undeclared), filename_noexist)
+    filepath_noexist = os.path.join(os.getenv(undeclared), filename_noexist)  # pyrefly: ignore[no-matching-overload]
 
     with TempRemoveEnv(undeclared):
       gdrivers_util.MaybeWriteOutputFile(filename_noexist, data_noexist)
       self.assertFalse(os.path.exists(filepath_noexist))
 
+
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

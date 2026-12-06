@@ -422,10 +422,7 @@ class GribTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
     )
     self.assertIsNotNone(ds)
     assert ds is not None
-    # google3 builds g2clib without USE_PNG, so Template 5.41 metadata loads
-    # while decoding pixel data fails (upstream expects checksum 41854).
-    with gdal.quiet_errors():
-      self.assertEqual(ds.GetRasterBand(1).Checksum(), -1)
+    self.assertEqual(ds.GetRasterBand(1).Checksum(), 41854)
 
   def test_grib_grib2_read_template_4_32(self):
     ds = gdal.Open(
@@ -766,10 +763,7 @@ class GribTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
       ds = gdal.Open(self.getTestFilePath('png_nbits_zero_decimal_scaled.grb2'))
       self.assertIsNotNone(ds)
       assert ds is not None
-      # google3 builds g2clib without USE_PNG, so Template 5.41 decoding fails
-      # (upstream expects checksum 5).
-      with gdal.quiet_errors():
-        self.assertEqual(ds.GetRasterBand(1).Checksum(), -1)
+      self.assertEqual(ds.GetRasterBand(1).Checksum(), 5)
 
     if _has_jp2k_driver():
       ds = gdal.Open(
@@ -1655,22 +1649,15 @@ class GribTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
         out_ds = gdal.Open(tmpfilename)
         self.assertIsNotNone(out_ds)
         assert out_ds is not None
-        if section5_template_number == gs5_png:
-          # google3 builds g2clib without USE_PNG; Template 5.41 encoding via
-          # the PNG driver succeeds, while reading pixel data back fails.
-          with gdal.quiet_errors():
-            cs = out_ds.GetRasterBand(1).Checksum()
-          self.assertEqual(cs, -1)
-        else:
-          cs = out_ds.GetRasterBand(1).Checksum()
-          expected_cs_tuple = (
-              expected_cs if isinstance(expected_cs, tuple) else (expected_cs,)
-          )
-          self.assertIn(
-              cs,
-              expected_cs_tuple,
-              msg=f'Unexpected checksum for {filename}, {options}',
-          )
+        cs = out_ds.GetRasterBand(1).Checksum()
+        expected_cs_tuple = (
+            expected_cs if isinstance(expected_cs, tuple) else (expected_cs,)
+        )
+        self.assertIn(
+            cs,
+            expected_cs_tuple,
+            msg=f'Unexpected checksum for {filename}, {options}',
+        )
         nd = out_ds.GetRasterBand(1).GetNoDataValue()
         out_ds = None
         gdal.Unlink(tmpfilename)
@@ -1693,8 +1680,9 @@ class GribTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
           0, 0, 2, 2, struct.pack(4 * 'f', 1.23, 1.45, 1.56, 1.78)
       )
 
-      # google3 builds g2clib without USE_PNG, so skip PNG read-back checks.
       encodings = ['SIMPLE_PACKING', 'COMPLEX_PACKING', 'IEEE_FLOATING_POINT']
+      if gdal.GetDriverByName('PNG') is not None:
+        encodings.append('PNG')
       if found_j2k_drivers and found_j2k_drivers != ['JPEG2000']:
         encodings.append('JPEG2000')
 
@@ -1745,8 +1733,9 @@ class GribTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
           struct.pack(4 * 'f', 1.23e10, -2.45e10, 1.23e10, -2.45e10),
       )
 
-      # google3 builds g2clib without USE_PNG, so skip PNG read-back checks.
       encodings = ['SIMPLE_PACKING']
+      if gdal.GetDriverByName('PNG') is not None:
+        encodings.append('PNG')
       if found_j2k_drivers:
         encodings.append('JPEG2000')
 

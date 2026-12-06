@@ -50,11 +50,11 @@ import glob
 import os
 import shutil
 import struct
-import unittest
 
 from osgeo import gdal
 
-from autotest2.gdrivers import gdrivers_util
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 
 DRIVER = 'hdf5'
@@ -65,7 +65,7 @@ SUBDATASET_COMPONENT = '//HDFEOS/SWATHS/OMI_Column_Amount_O3/Data_Fields/UVAeros
 
 class Hdf5Test(gdrivers_util.DriverTestCase):
 
-  def setUp(self):  # pytype: disable=signature-mismatch
+  def setUp(self):  # pyrefly: ignore[bad-override]
     super().setUp(DRIVER, EXT)
 
   def getTestFilePath(self, filename):
@@ -80,14 +80,14 @@ class Hdf5Test(gdrivers_util.DriverTestCase):
     self.CheckOpen(filepath)
     self.CheckShape(512, 512, 0)
 
-    self.assertEqual(self.src.GetMetadataDomainList(), ['', 'SUBDATASETS'])
+    self.assertEqual(self.src.GetMetadataDomainList(), ['', 'SUBDATASETS'])  # pyrefly: ignore[missing-attribute]
     expected = {
         'SUBDATASET_1_DESC': '[2x10] //MyGroup/Group_A/dset2 (32-bit integer)',
         'SUBDATASET_1_NAME': 'HDF5:"groups.h5"://MyGroup/Group_A/dset2',
         'SUBDATASET_2_DESC': '[3x3] //MyGroup/dset1 (32-bit integer)',
         'SUBDATASET_2_NAME': 'HDF5:"groups.h5"://MyGroup/dset1'
     }
-    subdatasets = self.src.GetMetadata('SUBDATASETS')
+    subdatasets = self.src.GetMetadata('SUBDATASETS')  # pyrefly: ignore[missing-attribute]
     for k in expected:
       self.assertIn(k, subdatasets)
       if 'DESC' in k:
@@ -100,7 +100,7 @@ class Hdf5Test(gdrivers_util.DriverTestCase):
   def testSubdataset1(self):
     filename = 'groups.h5'
     filepath = f'hdf5:{self.getTestFilePath(filename)}://MyGroup/dset1'
-    self.CheckOpen(filepath, check_driver='hdf5image')  # pytype: disable=wrong-arg-types
+    self.CheckOpen(filepath, check_driver='hdf5image')
     self.CheckShape(3, 3, 1)
     self.CheckBand(1, 18, gdal.GDT_Int32, None, 1, 3)
 
@@ -108,14 +108,14 @@ class Hdf5Test(gdrivers_util.DriverTestCase):
     filename = 'groups.h5'
     filepath = (
         f'hdf5:{self.getTestFilePath(filename)}://MyGroup/Group_A/dset2')
-    self.CheckOpen(filepath, check_driver='hdf5image')  # pytype: disable=wrong-arg-types
+    self.CheckOpen(filepath, check_driver='hdf5image')
     self.CheckShape(10, 2, 1)
     self.CheckBand(1, 110, gdal.GDT_Int32, None, 1, 10)
 
   def testArray(self):
     filename = 'u8be.h5'
     filepath = f'hdf5:{self.getTestFilePath(filename)}://TestArray'
-    self.CheckOpen(filepath, check_driver='hdf5image')  # pytype: disable=wrong-arg-types
+    self.CheckOpen(filepath, check_driver='hdf5image')
     self.CheckShape(5, 6, 1)
     self.CheckBand(1, 135, gdal.GDT_Byte, None, 0, 9)
 
@@ -123,13 +123,13 @@ class Hdf5Test(gdrivers_util.DriverTestCase):
     filename = 'metadata.h5'
     filepath = self.getTestFilePath(filename)
     self.CheckOpen(filepath)
-    metadata = self.src.GetMetadata()
+    metadata = self.src.GetMetadata()  # pyrefly: ignore[missing-attribute]
     key = ('Group_with_spaces_and_underscores_Dataset_with_spaces_and_'
            'underscores_attribute_with_spaces_and_underscores')
     self.assertIn(key, metadata)
     self.assertEqual(metadata[key].strip(), '0.1')
 
-    metadata_list = self.src.GetMetadata_List()
+    metadata_list = self.src.GetMetadata_List()  # pyrefly: ignore[missing-attribute]
     self.assertEqual(len(metadata), len(metadata_list))
     list_keys = sorted([item.split('=', 1)[0] for item in metadata_list])
     self.assertEqual(sorted(metadata.keys()), list_keys)
@@ -144,11 +144,11 @@ class Hdf5Test(gdrivers_util.DriverTestCase):
     self.CheckGeoTransform((0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
     self.CheckProjection('')
     self.CheckBand(1, 46173, gdal.GDT_Int8, None, 0, 5.0)
-    metadata = self.src.GetMetadata()
+    metadata = self.src.GetMetadata()  # pyrefly: ignore[missing-attribute]
     self.assertLen(metadata, 29)
     self.assertEqual('CF-1.7', metadata['Conventions'])
 
-    band = self.src.GetRasterBand(1)
+    band = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
     metadata = band.GetMetadata_Dict()
     self.assertLen(metadata, 24)
     self.assertEqual('2.9075606453705', metadata['STATISTICS_MEAN'])
@@ -168,7 +168,7 @@ class Hdf5Test(gdrivers_util.DriverTestCase):
     filename = 'groups.h5'
     filepath = self.getTestFilePath(filename)
     self.CheckOpen(filepath)
-    sds_list = self.src.GetMetadata('SUBDATASETS')
+    sds_list = self.src.GetMetadata('SUBDATASETS')  # pyrefly: ignore[missing-attribute]
     self.assertLen(sds_list, 4, 'Did not get expected subdataset count.')
     self.assertEqual(
         sds_list['SUBDATASET_1_NAME'],
@@ -186,9 +186,7 @@ class Hdf5Test(gdrivers_util.DriverTestCase):
   def test_hdf5_3(self):
     filename = 'u8be.h5'
     filepath = self.getTestFilePath(filename)
-    self.CheckOpen(
-        f'HDF5:"{filepath}"://TestArray', check_driver=False
-    )
+    self.CheckOpen(filepath, check_driver=False)
     self.CheckBand(1, 135)
 
   # Confirm subdataset access, and checksum.
@@ -1137,4 +1135,4 @@ class Hdf5Test(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

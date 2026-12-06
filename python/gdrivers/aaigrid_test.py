@@ -46,11 +46,10 @@ https://github.com/OSGeo/gdal/blob/master/autotest/gdrivers/aaigrid.py
 """
 import glob
 import os
-import unittest
 
 from osgeo import gdal
-
-from autotest2.gdrivers import gdrivers_util
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 DRIVER = gdrivers_util.AAIGRID_DRIVER
 EXT = '.asc'
@@ -58,7 +57,7 @@ EXT = '.asc'
 
 class AaigridTest(gdrivers_util.DriverTestCase):
 
-  def setUp(self):  # pytype: disable=signature-mismatch
+  def setUp(self):  # pyrefly: ignore[bad-override]
     super().setUp(DRIVER, EXT)
 
   def getTestFilePath(self, filename):
@@ -174,7 +173,7 @@ class AaigridTest(gdrivers_util.DriverTestCase):
         os.remove(xml_file)
       self.CheckOpen(filepath)
 
-    band = self.src.GetRasterBand(1)
+    band = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
     self.assertEqual(band.DataType, gdal.GDT_Float64)
 
   # TODO: b/335317901 - Rewrite test 11.
@@ -198,4 +197,4 @@ class AaigridTest(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

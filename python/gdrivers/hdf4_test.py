@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,24 +13,22 @@
 # limitations under the License.
 
 """Test HDF4 grids."""
-
+import glob
 import os
 
-
 from osgeo import gdal
-import unittest
-from autotest2.gdrivers import gdrivers_util
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 DRIVER_BASE = gdrivers_util.HDF4_DRIVER
 DRIVER = gdrivers_util.HDF4IMAGE_DRIVER
 EXT = '.hdf'
 
 
-@gdrivers_util.SkipIfDriverMissing(DRIVER)
 class Hdf4Test(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
-    super(Hdf4Test, self).setUp(DRIVER, EXT)
+  def setUp(self):  # pyrefly: ignore[bad-override]
+    super().setUp(DRIVER, EXT)
 
   def getTestFilePath(self, filename):
     return gdrivers_util.GetTestFilePath(os.path.join(DRIVER_BASE, filename))
@@ -102,6 +100,14 @@ class Hdf4Test(gdrivers_util.DriverTestCase):
       self.CheckProjection(prj_expected)
       self.CheckBand(1, 50054, gdal.GDT_Byte)
 
+  def testInfo(self):
+    globpath = gdrivers_util.GetTestFilePath(DRIVER_BASE) + '/*.json'
+    for jsonfile in sorted(glob.glob(globpath)):
+      filepath = os.path.splitext(jsonfile)[0]
+      with self.subTest(input=os.path.basename(filepath)):
+        self.CheckOpen(filepath)
+        self.CheckInfo()
+
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

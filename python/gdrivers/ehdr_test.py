@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2017 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -40,27 +39,26 @@
 
 Format is described here:
 
-http://www.gdal.org/frmt_various.html
+https://gdal.org/drivers/raster/ehdr.html
 
 Rewrite of:
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/gdrivers/ehdr.py
+https://github.com/OSGeo/gdal/blob/master/autotest/gdrivers/ehdr.py
 """
-
+import glob
 import os
 
-import unittest
-from autotest2.gdrivers import gdrivers_util
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 DRIVER = gdrivers_util.EHDR_DRIVER
 EXT = '.bil'
 
 
-@gdrivers_util.SkipIfDriverMissing(DRIVER)
 class TestReadEhdr(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
-    super(TestReadEhdr, self).setUp(DRIVER, EXT)
+  def setUp(self):  # pyrefly: ignore[bad-override]
+    super().setUp(DRIVER, EXT)
 
   def getTestFilePath(self, filename):
     return gdrivers_util.GetTestFilePath(os.path.join(DRIVER, filename))
@@ -69,24 +67,34 @@ class TestReadEhdr(gdrivers_util.DriverTestCase):
     self.CheckDriver()
 
   def testInfo(self):
-    for base in (
-        '1bit',
-        'byte',
-        'byte_reduced',
-        'ehdr10',
-        'ehdr_8',
-        'float32',
-        'test_4',):
-      filepath = self.getTestFilePath(base + EXT)
-      self.CheckOpen(filepath)
-      self.CheckInfo()
+    globpath = gdrivers_util.GetTestFilePath(DRIVER) + '/*.json'
+    for jsonfile in sorted(glob.glob(globpath)):
+      filepath = os.path.splitext(jsonfile)[0]
+      with self.subTest(input=os.path.basename(filepath)):
+        self.CheckOpen(filepath)
+        self.CheckInfo()
+
+  # TODO: b/335317901 - test_ehdr_1
+  # TODO: b/335317901 - test_ehdr_2
+  # TODO: b/335317901 - test_ehdr_3
+  # TODO: b/335317901 - test_ehdr_4
+  # TODO: b/335317901 - test_ehdr_6
+  # TODO: b/335317901 - test_ehdr_7
+  # TODO: b/335317901 - test_ehdr_8
+  # TODO: b/335317901 - test_ehdr_9
+  # TODO: b/335317901 - test_ehdr_10
+  # TODO: b/335317901 - test_ehdr_11
+  # TODO: b/335317901 - test_ehdr_12
+  # TODO: b/335317901 - test_ehdr_13
+  # TODO: b/335317901 - test_ehdr_14
+  # TODO: b/335317901 - test_ehdr_rat
+  # TODO: b/335317901 - test_ehdr_approx_stats_flag
 
 
-@gdrivers_util.SkipIfDriverMissing(DRIVER)
 class TestCreateCopyEhdr(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
-    super(TestCreateCopyEhdr, self).setUp(DRIVER, EXT)
+  def setUp(self):  # pyrefly: ignore[bad-override]
+    super().setUp(DRIVER, EXT)
 
   def testCreateCopy(self):
     self.CheckCreateCopySimple(gdrivers_util.TIFF_BYTE_FILE)
@@ -96,4 +104,4 @@ class TestCreateCopyEhdr(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

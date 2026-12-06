@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -38,22 +38,21 @@
 
 Rewrite of deregister_all_jpeg2000_drivers_but:
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/pymod/gdaltest.py#L1125
+https://github.com/OSGeo/gdal/blob/master/autotest/pymod/gdaltest.py
 """
 
 import contextlib
 
-
+from absl import logging
 from osgeo import gdal
-import logging
-from autotest2.gdrivers import gdrivers_util
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 JP2K_DRIVERS = (
     gdrivers_util.JPEG2000_DRIVER,
     gdrivers_util.JP2ECW_DRIVER,
     gdrivers_util.JP2KAK_DRIVER,
-    gdrivers_util.JP2MRSID,
-    gdrivers_util.JP2OPENJPEG
+    gdrivers_util.JP2MRSID_DRIVER,
+    gdrivers_util.JP2OPENJPEG_DRIVER,
 )
 
 
@@ -68,9 +67,9 @@ def DeregisterJpeg2000(skip=None):
     List of driver names that were removed in this context.
   """
   drivers = list(JP2K_DRIVERS)
-  if isinstance(skip, str) or isinstance(skip, unicode):
+  if isinstance(skip, str):
     skip = [skip]
-  for driver_name in skip:
+  for driver_name in skip:  # pyrefly: ignore[not-iterable]
     drivers.remove(driver_name)
 
   unregistered = []
@@ -91,6 +90,6 @@ def DeregisterJpeg2000(skip=None):
     drv = gdal.GetDriverByName(driver_name)
     try:
       drv.Register()
-    # pylint:disable=broad-except
+    # pylint:disable-next=broad-except
     except Exception as error:
       logging.error('Unable to re-register %s: %s', driver_name, error)
