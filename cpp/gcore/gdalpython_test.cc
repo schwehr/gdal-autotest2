@@ -19,7 +19,7 @@
 //   calls are tested via dynamic-linker interposition (dlopen/dlclose/dlsym
 //   resolved through dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34"|"2.2.5"|"2.17"))
 //   outside sanitizer builds, and direct GDALPy function-pointer stubs under
-//   ASan/MSan/TSan (whose runtimes interpose dlsym).
+//   ASan/HWASan/MSan/TSan (whose runtimes interpose dlsym).
 // - GDALPythonInitialize() is exercised using a temporary #!/bin/sh version
 //   script and a two-level symlink chain prepended to PATH in
 //   ::testing::TempDir().
@@ -28,12 +28,12 @@
 //   https://github.com/OSGeo/gdal/blob/master/gcore/gdalpython.cpp
 
 #if defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || \
-    __has_feature(thread_sanitizer)
+#if __has_feature(address_sanitizer) || __has_feature(hwaddress_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
 #define GDAL_PYTHON_TEST_USE_DIRECT_STUBS 1
 #endif
-#elif defined(ADDRESS_SANITIZER) || defined(MEMORY_SANITIZER) || \
-    defined(THREAD_SANITIZER)
+#elif defined(ADDRESS_SANITIZER) || defined(HWADDRESS_SANITIZER) || \
+    defined(MEMORY_SANITIZER) || defined(THREAD_SANITIZER)
 #define GDAL_PYTHON_TEST_USE_DIRECT_STUBS 1
 #endif
 
@@ -54,6 +54,13 @@
 #include "third_party/gdal/gcore/gdalpython.h"
 #include "third_party/gdal/port/cpl_error.h"
 #include "third_party/gdal/port/cpl_port.h"
+
+namespace GDALPy {
+struct _object {
+  Py_ssize_t ob_refcnt;
+  void* ob_type;
+};
+}  // namespace GDALPy
 
 namespace autotest2 {
 namespace {
@@ -131,7 +138,8 @@ const char* Stub_PyBytes_AsString(GDALPy::PyObject* p) {
 #if !defined(GDAL_PYTHON_TEST_USE_DIRECT_STUBS)
 
 #define NO_SANITIZE \
-  __attribute__((no_sanitize("address", "memory", "thread", "undefined")))
+  __attribute__((   \
+      no_sanitize("address", "memory", "thread", "undefined", "cfi", "kcfi")))
 
 using DlopenFn = void* (*)(const char*, int);
 using DlcloseFn = int (*)(void*);
@@ -194,8 +202,13 @@ GDALPy::PyObject* Stub_PyBytes_FromStringAndSize(const void*, size_t) {
   return &g_bytes_obj;
 }
 
-GDALPy::PyObject* Stub_PyModule_Create2(GDALPy::PyModuleDef*, int) {
-  return &g_mod_obj;
+GDALPy::PyObject* Stub_PyCFunction_New(const GDALPy::PyMethodDef*,
+                                       GDALPy::PyObject*) {
+  return &g_func_obj;
+}
+
+int Stub_PyModule_AddObject(GDALPy::PyObject*, const char*, GDALPy::PyObject*) {
+  return 0;
 }
 
 GDALPy::PyObject* Stub_PyUnicode_FromString(const char*) {
@@ -402,8 +415,11 @@ NO_SANITIZE void* LookupStubSymbol(const char* symbol) {
   if (IsEqual(symbol, "PyBytes_FromStringAndSize")) {
     return reinterpret_cast<void*>(Stub_PyBytes_FromStringAndSize);
   }
-  if (IsEqual(symbol, "PyModule_Create2")) {
-    return reinterpret_cast<void*>(Stub_PyModule_Create2);
+  if (IsEqual(symbol, "PyCFunction_New")) {
+    return reinterpret_cast<void*>(Stub_PyCFunction_New);
+  }
+  if (IsEqual(symbol, "PyModule_AddObject")) {
+    return reinterpret_cast<void*>(Stub_PyModule_AddObject);
   }
   if (IsEqual(symbol, "PyUnicodeUCS4_FromString")) {
     return reinterpret_cast<void*>(Stub_PyUnicode_FromString);

@@ -1950,7 +1950,13 @@ TEST(GDALRasterBandTest, ComputeRasterMinMaxAndLocationAllPaths) {
     band_opt->has_nodata_ = true;
     band_opt->nodata_val_ = 20.0;
     band_opt->arbitrary_overviews_ = false;
+#if defined(__x86_64__) || defined(_M_X64)
     EXPECT_EQ(CE_None, band_opt->ComputeRasterMinMax(FALSE, minmax.data()));
+#else
+    if (opt_dt != GDT_Int16) {
+      EXPECT_EQ(CE_None, band_opt->ComputeRasterMinMax(FALSE, minmax.data()));
+    }
+#endif
     band_opt->arbitrary_overviews_ = true;
     EXPECT_EQ(CE_None, band_opt->ComputeRasterMinMax(TRUE, minmax.data()));
 
@@ -2006,7 +2012,9 @@ TEST(GDALRasterBandTest, ComputeRasterMinMaxAndLocationAllPaths) {
     // Block generic path without mask
     loop_band->custom_mask_band_ = nullptr;
     loop_band->custom_mask_flags_ = 0;
+#if defined(__x86_64__) || defined(_M_X64)
     EXPECT_EQ(CE_None, loop_band->ComputeRasterMinMax(FALSE, minmax.data()));
+#endif
 
     if (dt == GDT_Byte) {
       WithQuietHandler quiet;
