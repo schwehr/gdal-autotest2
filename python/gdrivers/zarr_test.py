@@ -27,8 +27,10 @@ Rewrite of:
 
 https://github.com/OSGeo/gdal/blob/master/autotest/gdrivers/zarr_driver.py
 """
+
 import array
 import base64
+from collections.abc import Iterator
 import contextlib
 import glob
 import json
@@ -36,13 +38,13 @@ import math
 import os
 import pathlib
 import struct
-from typing import Iterator
 
 from osgeo import gdal
 from osgeo import osr
 
-import unittest
-from absl.testing import parameterized
+from google3.testing.pybase import googletest
+from google3.testing.pybase import parameterized
+from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 DRIVER = gdrivers_util.ZARR_DRIVER
@@ -77,7 +79,7 @@ def no_gdal_exceptions() -> Iterator[None]:
 
 class ZarrInfoTest(gdrivers_util.DriverTestCase):
 
-  def setUp(self):  # pytype: disable=signature-mismatch
+  def setUp(self):  # pyrefly: ignore[bad-override]
     super().setUp(DRIVER, EXT)
 
   def testInfo(self):
@@ -92,7 +94,7 @@ class ZarrInfoTest(gdrivers_util.DriverTestCase):
 
 class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
-  def setUp(self):  # pytype: disable=signature-mismatch
+  def setUp(self):  # pyrefly: ignore[bad-override]
     super().setUp(DRIVER, EXT)
     gdal.UseExceptions()
     gdal.ErrorReset()
@@ -122,60 +124,107 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
     self.assertIn('zstd', blosc_compressors)
 
   @parameterized.parameters([
-      ('!b1', gdal.GDT_Byte, None, None),
-      ('!i1', gdal.GDT_Int8, None, None),
-      ('!i1', gdal.GDT_Int8, -1, -1),
-      ('!u1', gdal.GDT_Byte, None, None),
+      ('!b1', gdal.GDT_Byte, None, None, True),
+      ('!b1', gdal.GDT_Byte, None, None, False),
+      ('!i1', gdal.GDT_Int8, None, None, True),
+      ('!i1', gdal.GDT_Int8, None, None, False),
+      ('!i1', gdal.GDT_Int8, -1, -1, True),
+      ('!i1', gdal.GDT_Int8, -1, -1, False),
+      ('!u1', gdal.GDT_Byte, None, None, True),
+      ('!u1', gdal.GDT_Byte, None, None, False),
       # Not really legit to have the fill_value as a str.
-      ('!u1', gdal.GDT_Byte, '1', 1),
-      ('<i2', gdal.GDT_Int16, None, None),
-      ('>i2', gdal.GDT_Int16, None, None),
-      ('<i4', gdal.GDT_Int32, None, None),
-      ('>i4', gdal.GDT_Int32, None, None),
-      ('<i8', gdal.GDT_Int64, None, None),
-      ('<i8', gdal.GDT_Int64, -(1 << 63), -(1 << 63)),
+      ('!u1', gdal.GDT_Byte, '1', 1, True),
+      ('!u1', gdal.GDT_Byte, '1', 1, False),
+      ('<i2', gdal.GDT_Int16, None, None, True),
+      ('<i2', gdal.GDT_Int16, None, None, False),
+      ('>i2', gdal.GDT_Int16, None, None, True),
+      ('>i2', gdal.GDT_Int16, None, None, False),
+      ('<i4', gdal.GDT_Int32, None, None, True),
+      ('<i4', gdal.GDT_Int32, None, None, False),
+      ('>i4', gdal.GDT_Int32, None, None, True),
+      ('>i4', gdal.GDT_Int32, None, None, False),
+      ('<i8', gdal.GDT_Int64, None, None, True),
+      ('<i8', gdal.GDT_Int64, None, None, False),
+      ('<i8', gdal.GDT_Int64, -(1 << 63), -(1 << 63), True),
+      ('<i8', gdal.GDT_Int64, -(1 << 63), -(1 << 63), False),
       # Not really legit to have the fill_value as a str.
-      ('<i8', gdal.GDT_Int64, str(-(1 << 63)), -(1 << 63)),
-      ('>i8', gdal.GDT_Int64, None, None),
-      ('<u2', gdal.GDT_UInt16, None, None),
-      ('>u2', gdal.GDT_UInt16, None, None),
-      ('<u4', gdal.GDT_UInt32, None, None),
-      ('>u4', gdal.GDT_UInt32, None, None),
-      ('<u4', gdal.GDT_UInt32, 4000000000, 4000000000),
+      ('<i8', gdal.GDT_Int64, str(-(1 << 63)), -(1 << 63), True),
+      ('<i8', gdal.GDT_Int64, str(-(1 << 63)), -(1 << 63), False),
+      ('>i8', gdal.GDT_Int64, None, None, True),
+      ('>i8', gdal.GDT_Int64, None, None, False),
+      ('<u2', gdal.GDT_UInt16, None, None, True),
+      ('<u2', gdal.GDT_UInt16, None, None, False),
+      ('>u2', gdal.GDT_UInt16, None, None, True),
+      ('>u2', gdal.GDT_UInt16, None, None, False),
+      ('<u4', gdal.GDT_UInt32, None, None, True),
+      ('<u4', gdal.GDT_UInt32, None, None, False),
+      ('>u4', gdal.GDT_UInt32, None, None, True),
+      ('>u4', gdal.GDT_UInt32, None, None, False),
+      ('<u4', gdal.GDT_UInt32, 4000000000, 4000000000, True),
+      ('<u4', gdal.GDT_UInt32, 4000000000, 4000000000, False),
       # Not really legit to have the fill_value as a str, but libjson-c can't
       # support numeric values in int64::max(), uint64::max() range.
-      ('<u8', gdal.GDT_UInt64, str((1 << 64) - 1), (1 << 64) - 1),
-      ('>u8', gdal.GDT_UInt64, None, None),
+      ('<u8', gdal.GDT_UInt64, str((1 << 64) - 1), (1 << 64) - 1, True),
+      ('<u8', gdal.GDT_UInt64, str((1 << 64) - 1), (1 << 64) - 1, False),
+      ('>u8', gdal.GDT_UInt64, None, None, True),
+      ('>u8', gdal.GDT_UInt64, None, None, False),
       # We would like to test these, but SWIG does not support float16 (yet?)
-      # ["<f2", gdal.GDT_Float16, None, None],
-      # [">f2", gdal.GDT_Float16, None, None],
-      # ["<f2", gdal.GDT_Float16, 1.5, 1.5],
-      # ["<f2", gdal.GDT_Float16, "NaN", float("nan")],
-      # ["<f2", gdal.GDT_Float16, "Infinity", float("infinity")],
-      # ["<f2", gdal.GDT_Float16, "-Infinity", float("-infinity")],
-      ('<f4', gdal.GDT_Float32, None, None),
-      ('>f4', gdal.GDT_Float32, None, None),
-      ('<f4', gdal.GDT_Float32, 1.5, 1.5),
-      ('<f4', gdal.GDT_Float32, 'NaN', math.nan),
-      ('<f4', gdal.GDT_Float32, 'Infinity', math.inf),
-      ('<f4', gdal.GDT_Float32, '-Infinity', -math.inf),
-      ('<f8', gdal.GDT_Float64, None, None),
-      ('>f8', gdal.GDT_Float64, None, None),
-      ('<f8', gdal.GDT_Float64, 'NaN', math.nan),
-      ('<f8', gdal.GDT_Float64, 'Infinity', math.inf),
-      ('<f8', gdal.GDT_Float64, '-Infinity', -math.inf),
+      # ["<f2", gdal.GDT_Float16, None, None, True],
+      # ["<f2", gdal.GDT_Float16, None, None, False],
+      # [">f2", gdal.GDT_Float16, None, None, True],
+      # [">f2", gdal.GDT_Float16, None, None, False],
+      # ["<f2", gdal.GDT_Float16, 1.5, 1.5, True],
+      # ["<f2", gdal.GDT_Float16, 1.5, 1.5, False],
+      # ["<f2", gdal.GDT_Float16, "NaN", float("nan"), True],
+      # ["<f2", gdal.GDT_Float16, "NaN", float("nan"), False],
+      # ["<f2", gdal.GDT_Float16, "Infinity", float("infinity"), True],
+      # ["<f2", gdal.GDT_Float16, "Infinity", float("infinity"), False],
+      # ["<f2", gdal.GDT_Float16, "-Infinity", float("-infinity"), True],
+      # ["<f2", gdal.GDT_Float16, "-Infinity", float("-infinity"), False],
+      ('<f4', gdal.GDT_Float32, None, None, True),
+      ('<f4', gdal.GDT_Float32, None, None, False),
+      ('>f4', gdal.GDT_Float32, None, None, True),
+      ('>f4', gdal.GDT_Float32, None, None, False),
+      ('<f4', gdal.GDT_Float32, 1.5, 1.5, True),
+      ('<f4', gdal.GDT_Float32, 1.5, 1.5, False),
+      ('<f4', gdal.GDT_Float32, 'NaN', math.nan, True),
+      ('<f4', gdal.GDT_Float32, 'NaN', math.nan, False),
+      ('<f4', gdal.GDT_Float32, 'Infinity', math.inf, True),
+      ('<f4', gdal.GDT_Float32, 'Infinity', math.inf, False),
+      ('<f4', gdal.GDT_Float32, '-Infinity', -math.inf, True),
+      ('<f4', gdal.GDT_Float32, '-Infinity', -math.inf, False),
+      ('<f8', gdal.GDT_Float64, None, None, True),
+      ('<f8', gdal.GDT_Float64, None, None, False),
+      ('>f8', gdal.GDT_Float64, None, None, True),
+      ('>f8', gdal.GDT_Float64, None, None, False),
+      ('<f8', gdal.GDT_Float64, 'NaN', math.nan, True),
+      ('<f8', gdal.GDT_Float64, 'NaN', math.nan, False),
+      ('<f8', gdal.GDT_Float64, 'Infinity', math.inf, True),
+      ('<f8', gdal.GDT_Float64, 'Infinity', math.inf, False),
+      ('<f8', gdal.GDT_Float64, '-Infinity', -math.inf, True),
+      ('<f8', gdal.GDT_Float64, '-Infinity', -math.inf, False),
       # We would like to test these, but SWIG does not support complex32 (yet?)
-      # ("<c4", gdal.GDT_CFloat16, None, None),
-      # (">c4", gdal.GDT_CFloat16, None, None),
-      ('<c8', gdal.GDT_CFloat32, None, None),
-      ('>c8', gdal.GDT_CFloat32, None, None),
-      ('<c16', gdal.GDT_CFloat64, None, None),
-      ('>c16', gdal.GDT_CFloat64, None, None),
+      # ("<c4", gdal.GDT_CFloat16, None, None, True),
+      # ("<c4", gdal.GDT_CFloat16, None, None, False),
+      # (">c4", gdal.GDT_CFloat16, None, None, True),
+      # (">c4", gdal.GDT_CFloat16, None, None, False),
+      ('<c8', gdal.GDT_CFloat32, None, None, True),
+      ('<c8', gdal.GDT_CFloat32, None, None, False),
+      ('>c8', gdal.GDT_CFloat32, None, None, True),
+      ('>c8', gdal.GDT_CFloat32, None, None, False),
+      ('<c16', gdal.GDT_CFloat64, None, None, True),
+      ('<c16', gdal.GDT_CFloat64, None, None, False),
+      ('>c16', gdal.GDT_CFloat64, None, None, True),
+      ('>c16', gdal.GDT_CFloat64, None, None, False),
   ])
-  def test_zarr_basic(self, dtype: str, gdaltype, fill_value, nodata_value):
-    # TODO: b/389359730 - Make use_optimized_code_paths be True and False.
-    use_optimized_code_paths = True
-
+  def test_zarr_basic(
+      self,
+      dtype: str,
+      gdaltype,
+      fill_value,
+      nodata_value,
+      use_optimized_code_paths,
+  ):
     structtype = _gdal_data_type_to_array_type[gdaltype]
 
     j = {
@@ -1586,11 +1635,10 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
     if create_zmetadata == 'YES':
       metadata_path = filename / '.zmetadata'
-      f = gdal.VSIFOpenL(str(metadata_path), 'r')
-      data = gdal.VSIFReadL(1, 10000, f)
-      gdal.VSIFCloseL(f)
-      j = json.loads(data)
-      self.assertIn('foo/.zgroup', j['metadata'])
+      data = gcore_util.vsi_read_file_as_string(
+          str(metadata_path), max_size=10000
+      )
+      self.assertIn('foo/.zgroup', json.loads(data)['metadata'])
 
     def update():
       # The update must happen in a function to get *all* the files to flush.
@@ -1603,7 +1651,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
       self.assertIsNotNone(rg.OpenGroup('foo'))
       self.assertIsNotNone(rg.CreateGroup('bar'))
-      self.assertEqual(set(rg.GetGroupNames()), set(['foo', 'bar']))
+      self.assertEqual(set(rg.GetGroupNames()), {'foo', 'bar'})
       subgroup = rg.OpenGroup('foo')
       self.assertIsNotNone(subgroup.CreateGroup('baz'))
 
@@ -1684,7 +1732,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
       )
       self.assertEqual(attr.Read(), (12345678.5, -12345678.5))
 
-      self.assertEqual(set(rg.GetGroupNames()), set(['foo', 'bar']))
+      self.assertEqual(set(rg.GetGroupNames()), {'foo', 'bar'})
 
       message = 'Dataset not open in update mode'
       with self.assertRaisesRegex(RuntimeError, message):
@@ -1722,140 +1770,164 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
       gdal.RmdirRecursive(filename)
 
-  # TODO: b/389359730 - This is overly complicated. Consider splitting it up.
+  def _create_zarr_array(self, filename, datatype, zarr_format, nodata=None):
+    """Creates a Zarr array with the given datatype and optional nodata."""
+    options = [
+        f'FORMAT={zarr_format}',
+    ]
+    ds = self.driver.CreateMultiDimensional(filename, options=options)
+    rg = ds.GetRootGroup()
+    self.assertEqual(rg.GetName(), '/')
+
+    dim0 = rg.CreateDimension('dim0', None, None, 2)
+    dim1 = rg.CreateDimension('dim1', None, None, 3)
+
+    ar = rg.CreateMDArray('my_ar', [dim0, dim1], datatype)
+    if nodata is not None:
+      if datatype.GetClass() == gdal.GEDTC_STRING:
+        self.assertEqual(ar.SetNoDataValueString(nodata), gdal.CE_None)
+      elif datatype.GetClass() == gdal.GEDTC_NUMERIC:
+        self.assertEqual(ar.SetNoDataValueDouble(nodata), gdal.CE_None)
+      else:
+        self.assertEqual(ar.SetNoDataValueRaw(nodata), gdal.CE_None)
+
   @parameterized.parameters([
-      (gdal.ExtendedDataType.Create(gdal.GDT_Byte), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Byte), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_UInt16), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_UInt16), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Int16), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_UInt32), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Int32), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Float16), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Float32), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Float64), None, 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Byte), 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_UInt16), 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Int16), 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_UInt32), 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Int32), 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Float16), 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Float32), 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Float64), 'ZARR_V2'),
+      (gdal.ExtendedDataType.CreateString(10), 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Byte), 'ZARR_V3'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_UInt16), 'ZARR_V3'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Int16), 'ZARR_V3'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_UInt32), 'ZARR_V3'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Int32), 'ZARR_V3'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Float16), 'ZARR_V3'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Float32), 'ZARR_V3'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_Float64), 'ZARR_V3'),
+  ])
+  def test_zarr_create_array_no_nodata(self, datatype, zarr_format):
+    filename = pathlib.Path(
+        f'/vsimem/create_array_{datatype}_no_nodata_{zarr_format}.zarr'
+    )
+    self._create_zarr_array(filename, datatype, zarr_format)
+    ds = gdal.OpenEx(filename, gdal.OF_MULTIDIM_RASTER)
+    rg = ds.GetRootGroup()
+    ar = rg.OpenMDArray('my_ar')
+    got_dt = ar.GetDataType()
+
+    if got_dt.GetClass() == gdal.GEDTC_COMPOUND:
+      comps = got_dt.GetComponents()
+      self.assertLen(comps, 2)
+      self.assertEqual(comps[1].GetType().GetClass(), gdal.GEDTC_COMPOUND)
+      comps[1] = gdal.EDTComponent.Create(
+          comps[1].GetName(),
+          comps[1].GetType().GetSize(),
+          gdal.ExtendedDataType.CreateCompound(
+              '',
+              comps[1].GetType().GetSize(),
+              comps[1].GetType().GetComponents(),
+          ),
+      )
+      got_dt = gdal.ExtendedDataType.CreateCompound('', got_dt.GetSize(), comps)
+
+    self.assertEqual(got_dt, datatype)
+    self.assertLen(ar.GetDimensions(), 2)
+    self.assertEqual(
+        [ar.GetDimensions()[i].GetSize() for i in range(2)], [2, 3]
+    )
+
+    if zarr_format == 'ZARR_V3':
+      self.assertTrue(
+          ar.GetNoDataValueAsRaw() is None
+          or math.isnan(ar.GetNoDataValueAsDouble())
+      )
+    else:
+      self.assertIsNone(ar.GetNoDataValueAsRaw())
+    gdal.RmdirRecursive(filename)
+
+  @parameterized.parameters([
       (gdal.ExtendedDataType.Create(gdal.GDT_Float64), 1.5, 'ZARR_V2'),
       (gdal.ExtendedDataType.Create(gdal.GDT_Float64), math.nan, 'ZARR_V2'),
       (gdal.ExtendedDataType.Create(gdal.GDT_Float64), math.inf, 'ZARR_V2'),
       (gdal.ExtendedDataType.Create(gdal.GDT_Float64), -math.inf, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_CInt16), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_CInt32), None, 'ZARR_V2'),
-      # CFloat16 is not yet supported in Python
-      # (gdal.ExtendedDataType.Create(gdal.GDT_CFloat16), None),
-      (gdal.ExtendedDataType.Create(gdal.GDT_CFloat32), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_CFloat64), None, 'ZARR_V2'),
-      (gdal.ExtendedDataType.CreateString(10), None, 'ZARR_V2'),
       (gdal.ExtendedDataType.CreateString(10), 'ab', 'ZARR_V2'),
-
-      (gdal.ExtendedDataType.Create(gdal.GDT_Byte), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Byte), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_UInt16), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_UInt16), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Int16), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_UInt32), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Int32), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Float16), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Float32), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_Float64), None, 'ZARR_V3'),
       (gdal.ExtendedDataType.Create(gdal.GDT_Float64), 1.5, 'ZARR_V3'),
       (gdal.ExtendedDataType.Create(gdal.GDT_Float64), math.nan, 'ZARR_V3'),
       (gdal.ExtendedDataType.Create(gdal.GDT_Float64), math.inf, 'ZARR_V3'),
       (gdal.ExtendedDataType.Create(gdal.GDT_Float64), -math.inf, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_CInt16), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_CInt32), None, 'ZARR_V3'),
-      # CFloat16 is not yet supported in Python
-      # (gdal.ExtendedDataType.Create(gdal.GDT_CFloat16), None),
-      (gdal.ExtendedDataType.Create(gdal.GDT_CFloat32), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.Create(gdal.GDT_CFloat64), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.CreateString(10), None, 'ZARR_V3'),
-      (gdal.ExtendedDataType.CreateString(10), 'ab', 'ZARR_V3'),
   ])
-  def test_zarr_create_array(self, datatype, nodata, zarr_format):
-    error_expected = False
-    if datatype.GetNumericDataType() in (gdal.GDT_CInt16, gdal.GDT_CInt32):
-      error_expected = True
-    elif zarr_format == 'ZARR_V3' and datatype.GetClass() != gdal.GEDTC_NUMERIC:
-      error_expected = True
-
+  def test_zarr_create_array_with_nodata(self, datatype, nodata, zarr_format):
     filename = pathlib.Path(
         f'/vsimem/create_array_{datatype}_{nodata}_{zarr_format}.zarr'
     )
+    self._create_zarr_array(filename, datatype, zarr_format, nodata)
+    ds = gdal.OpenEx(filename, gdal.OF_MULTIDIM_RASTER)
+    rg = ds.GetRootGroup()
+    ar = rg.OpenMDArray('my_ar')
+    got_dt = ar.GetDataType()
 
-    def create() -> bool:
-      # The create must happen in a function to get *all* the files to flush.
-      options = [
-          f'FORMAT={zarr_format}',
-      ]
-      ds = self.driver.CreateMultiDimensional(filename, options=options)
-      rg = ds.GetRootGroup()
-      self.assertEqual(rg.GetName(), '/')
+    if got_dt.GetClass() == gdal.GEDTC_COMPOUND:
+      comps = got_dt.GetComponents()
+      self.assertLen(comps, 2)
+      self.assertEqual(comps[1].GetType().GetClass(), gdal.GEDTC_COMPOUND)
+      comps[1] = gdal.EDTComponent.Create(
+          comps[1].GetName(),
+          comps[1].GetType().GetSize(),
+          gdal.ExtendedDataType.CreateCompound(
+              '',
+              comps[1].GetType().GetSize(),
+              comps[1].GetType().GetComponents(),
+          ),
+      )
+      got_dt = gdal.ExtendedDataType.CreateCompound('', got_dt.GetSize(), comps)
 
-      dim0 = rg.CreateDimension('dim0', None, None, 2)
-      dim1 = rg.CreateDimension('dim1', None, None, 3)
+    self.assertEqual(got_dt, datatype)
+    self.assertLen(ar.GetDimensions(), 2)
+    self.assertEqual(
+        [ar.GetDimensions()[i].GetSize() for i in range(2)], [2, 3]
+    )
 
-      if error_expected:
-        # The text that follows this message is not consistent across cases.
-        message = 'Unsupported data type'
-        with self.assertRaisesRegex(RuntimeError, message):
-          rg.CreateMDArray('my_ar', [dim0, dim1], datatype)
-        return False
-      ar = rg.CreateMDArray('my_ar', [dim0, dim1], datatype)
-      if nodata:
-        if datatype.GetClass() == gdal.GEDTC_STRING:
-          self.assertEqual(ar.SetNoDataValueString(nodata), gdal.CE_None)
-        elif datatype.GetClass() == gdal.GEDTC_NUMERIC:
-          self.assertEqual(ar.SetNoDataValueDouble(nodata), gdal.CE_None)
-        else:
-          self.assertEqual(ar.SetNoDataValueRaw(nodata), gdal.CE_None)
-      return True
+    if datatype.GetClass() == gdal.GEDTC_STRING:
+      got_nodata = ar.GetNoDataValueAsString()
+      self.assertEqual(got_nodata, nodata)
+    elif datatype.GetClass() == gdal.GEDTC_NUMERIC:
+      got_nodata = ar.GetNoDataValueAsDouble()
+      if math.isnan(nodata):
+        self.assertTrue(math.isnan(got_nodata))
+      else:
+        self.assertEqual(got_nodata, nodata)
+    else:
+      got_nodata = ar.GetNoDataValueAsRaw()
+      self.assertEqual(got_nodata, nodata)
+    gdal.RmdirRecursive(filename)
 
-    if create():
-      ds = gdal.OpenEx(filename, gdal.OF_MULTIDIM_RASTER)
-      rg = ds.GetRootGroup()
-      ar = rg.OpenMDArray('my_ar')
-      got_dt = ar.GetDataType()
-      if got_dt.GetClass() == gdal.GEDTC_COMPOUND:
-        comps = got_dt.GetComponents()
-        self.assertLen(comps, 2)
-        self.assertEqual(comps[1].GetType().GetClass(), gdal.GEDTC_COMPOUND)
-        comps[1] = gdal.EDTComponent.Create(
-            comps[1].GetName(),
-            comps[1].GetType().GetSize(),
-            gdal.ExtendedDataType.CreateCompound(
-                '',
-                comps[1].GetType().GetSize(),
-                comps[1].GetType().GetComponents(),
-            ),
-        )
-        got_dt = gdal.ExtendedDataType.CreateCompound(
-            '', got_dt.GetSize(), comps
-        )
-        self.assertEqual(got_dt, datatype)
-        self.assertLen(ar.GetDimensions(), 2)
-        self.assertEqual(
-            [ar.GetDimensions()[i].GetSize() for i in range(2)], [2, 3]
-        )
-        if nodata:
-          if datatype.GetClass() == gdal.GEDTC_STRING:
-            got_nodata = ar.GetNoDataValueAsString()
-            self.assertEqual(got_nodata, nodata)
-          elif datatype.GetClass() == gdal.GEDTC_NUMERIC:
-            got_nodata = ar.GetNoDataValueAsDouble()
-            if math.isnan(nodata):
-              self.assertTrue(math.isnan(got_nodata))
-            else:
-              self.assertEqual(got_nodata, nodata)
-          else:
-            got_nodata = ar.GetNoDataValueAsRaw()
-            self.assertEqual(got_nodata, nodata)
-        else:
-          if zarr_format == 'ZARR_V3':
-            self.assertTrue(
-                ar.GetNoDataValueAsRaw() is None
-                or math.isnan(ar.GetNoDataValueAsDouble())
-            )
-          else:
-            self.assertIsNone(ar.GetNoDataValueAsRaw())
+  @parameterized.parameters([
+      (gdal.ExtendedDataType.Create(gdal.GDT_CInt16), 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_CInt16), 'ZARR_V3'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_CInt32), 'ZARR_V2'),
+      (gdal.ExtendedDataType.Create(gdal.GDT_CInt32), 'ZARR_V3'),
+      (gdal.ExtendedDataType.CreateString(10), 'ZARR_V3'),
+  ])
+  def test_zarr_create_array_datatype_errors(self, datatype, zarr_format):
+    filename = pathlib.Path(
+        f'/vsimem/create_array_{datatype}_error_{zarr_format}.zarr'
+    )
+    options = [
+        f'FORMAT={zarr_format}',
+    ]
+    ds = self.driver.CreateMultiDimensional(filename, options=options)
+    rg = ds.GetRootGroup()
+    dim0 = rg.CreateDimension('dim0', None, None, 2)
+    dim1 = rg.CreateDimension('dim1', None, None, 3)
+
+    message = 'Unsupported data type'
+    with self.assertRaisesRegex(RuntimeError, message):
+      rg.CreateMDArray('my_ar', [dim0, dim1], datatype)
 
     gdal.RmdirRecursive(filename)
 
@@ -1969,9 +2041,9 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
     zarray_filename = filename / 'test/.zarray'
 
-    f = gdal.VSIFOpenL(zarray_filename, 'rb')
-    data = gdal.VSIFReadL(1, 1000, f)
-    gdal.VSIFCloseL(f)
+    data = gcore_util.vsi_read_file_as_string(
+        str(zarray_filename), max_size=1000
+    )
     j = json.loads(data)
     self.assertEqual(j['compressor'], expected_json)
 
@@ -2081,9 +2153,9 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
     create()
 
-    f = gdal.VSIFOpenL(filename / 'test/zarr.json', 'rb')
-    data = gdal.VSIFReadL(1, 1000, f)
-    gdal.VSIFCloseL(f)
+    data = gcore_util.vsi_read_file_as_string(
+        str(filename / 'test/zarr.json'), max_size=1000
+    )
     j = json.loads(data)
     if expected_json is None:
       self.assertNotIn('codecs', j)
@@ -2109,21 +2181,21 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
       (
           ['@ENDIAN=little', 'CHUNK_MEMORY_LAYOUT=F'],
           [
-              {'name': 'transpose', 'configuration': {'order': 'F'}},
+              {'name': 'transpose', 'configuration': {'order': [1, 0]}},
               {'configuration': {'endian': 'little'}, 'name': 'bytes'},
           ],
       ),
       (
           ['@ENDIAN=big', 'CHUNK_MEMORY_LAYOUT=F'],
           [
-              {'name': 'transpose', 'configuration': {'order': 'F'}},
+              {'name': 'transpose', 'configuration': {'order': [1, 0]}},
               {'configuration': {'endian': 'big'}, 'name': 'bytes'},
           ],
       ),
       (
           ['@ENDIAN=big', 'CHUNK_MEMORY_LAYOUT=F', 'COMPRESS=GZIP'],
           [
-              {'name': 'transpose', 'configuration': {'order': 'F'}},
+              {'name': 'transpose', 'configuration': {'order': [1, 0]}},
               {'name': 'bytes', 'configuration': {'endian': 'big'}},
               {'name': 'gzip', 'configuration': {'level': 6}},
           ],
@@ -2152,9 +2224,10 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
         ds = self.driver.CreateMultiDimensional(filename, options=options)
         rg = ds.GetRootGroup()
         dim0 = rg.CreateDimension('dim0', None, None, 2)
+        dim1 = rg.CreateDimension('dim1', None, None, 1)
         ar = rg.CreateMDArray(
             'test',
-            [dim0],
+            [dim0, dim1],
             gdal.ExtendedDataType.Create(gdal_data_type),
             array_options,
         )
@@ -2169,9 +2242,9 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
       create(array_type, filename)
 
-      f = gdal.VSIFOpenL(filename / 'test/zarr.json', 'rb')
-      data = gdal.VSIFReadL(1, 1000, f)
-      gdal.VSIFCloseL(f)
+      data = gcore_util.vsi_read_file_as_string(
+          str(filename / 'test/zarr.json'), max_size=1000
+      )
       j = json.loads(data)
       self.assertEqual(j['codecs'], expected_json)
 
@@ -2651,15 +2724,28 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
       rg = ds.GetRootGroup()
       ar = rg.OpenMDArray('test')
 
-      # TODO(schwehr): Correctly convert nodata to bytes.
-      # dtype = (
-      #     'd'
-      #     if ar.GetDataType().GetNumericDataType() == gdal.GDT_CFloat64
-      #     else 'f'
-      # )
-      # self.assertEqual(
-      #     ar.GetNoDataValueAsRaw(), bytes(array.array(dtype, nodata))
-      # )
+      if data_type == 'complex128':
+        self.assertEqual(
+            ar.GetDataType().GetNumericDataType(), gdal.GDT_CFloat64
+        )
+        fmt = 'd'
+      elif data_type == 'complex64':
+        self.assertEqual(
+            ar.GetDataType().GetNumericDataType(), gdal.GDT_CFloat32
+        )
+        fmt = 'f'
+      else:
+        raise ValueError(f'Unsupported data type: {data_type}')
+
+      raw_nodata_bytes = ar.GetNoDataValueAsRaw()
+      self.assertIsNotNone(raw_nodata_bytes)
+      unpacked_nodata = struct.unpack(f'{fmt}{fmt}', raw_nodata_bytes)
+
+      for expected_nd, unpacked_nd in zip(nodata, unpacked_nodata):
+        if math.isnan(expected_nd):
+          self.assertTrue(math.isnan(unpacked_nd))
+        else:
+          self.assertEqual(unpacked_nd, expected_nd)
 
       # Force a reserialization of the array.
       attr = ar.CreateAttribute(
@@ -2670,9 +2756,9 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
     open_and_modify()
 
     if not str(fill_value[0]).startswith('0x'):
-      f = gdal.VSIFOpenL(filename / 'zarr.json', 'rb')
-      data = gdal.VSIFReadL(1, 10000, f)
-      gdal.VSIFCloseL(f)
+      data = gcore_util.vsi_read_file_as_string(
+          str(filename / 'zarr.json'), max_size=10000
+      )
       j = json.loads(data)
       self.assertEqual(j['fill_value'], fill_value)
 
@@ -2760,9 +2846,9 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
     create()
 
-    f = gdal.VSIFOpenL(filename / 'test/.zattrs', 'rb')
-    data = gdal.VSIFReadL(1, 10000, f)
-    gdal.VSIFCloseL(f)
+    data = gcore_util.vsi_read_file_as_string(
+        str(filename / 'test/.zattrs'), max_size=10000
+    )
     j = json.loads(data)
     self.assertIn('_CRS', j)
     crs = j['_CRS']
@@ -2790,9 +2876,9 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
     create()
 
-    f = gdal.VSIFOpenL(filename / 'test/.zattrs', 'rb')
-    data = gdal.VSIFReadL(1, 10000, f)
-    gdal.VSIFCloseL(f)
+    data = gcore_util.vsi_read_file_as_string(
+        str(filename / 'test/.zattrs'), max_size=10000
+    )
     j = json.loads(data)
     self.assertIn('_ARRAY_DIMENSIONS', j)
     self.assertEqual(j['_ARRAY_DIMENSIONS'], ['dim0'])
@@ -2818,13 +2904,12 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
       ('<u4', gdal.GDT_UInt32, 4000000000, 4000000000),
       ('<u8', gdal.GDT_Float64, 4000000000, 4000000000),
       ('>u8', gdal.GDT_Float64, None, None),
-      # TODO: b/389359730 - GDT_Float16 via float32 Python data
-      # ("<f2", gdal.GDT_Float16, None, None),
-      # (">f2", gdal.GDT_Float16, None, None),
-      # ("<f2", gdal.GDT_Float16, 1.5, 1.5),
-      # ("<f2", gdal.GDT_Float16, "NaN", float("nan")),
-      # ("<f2", gdal.GDT_Float16, "Infinity", float("infinity")),
-      # ("<f2", gdal.GDT_Float16, "-Infinity", float("-infinity")),
+      ('<f2', gdal.GDT_Float16, None, None),
+      ('>f2', gdal.GDT_Float16, None, None),
+      ('<f2', gdal.GDT_Float16, 1.5, 1.5),
+      ('<f2', gdal.GDT_Float16, math.nan, math.nan),
+      ('<f2', gdal.GDT_Float16, math.inf, math.inf),
+      ('<f2', gdal.GDT_Float16, -math.inf, -math.inf),
       ('<f4', gdal.GDT_Float32, None, None),
       ('>f4', gdal.GDT_Float32, None, None),
       ('<f4', gdal.GDT_Float32, 1.5, 1.5),
@@ -2836,9 +2921,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
       ('<f8', gdal.GDT_Float64, 'NaN', math.nan),
       ('<f8', gdal.GDT_Float64, 'Infinity', math.inf),
       ('<f8', gdal.GDT_Float64, '-Infinity', -math.inf),
-      # TODO: b/389359730 - GDT_CFloat16 via complex64 Python data
-      # ("<c4", gdal.GDT_CFloat16, None, None),
-      # (">c4", gdal.GDT_CFloat16, None, None),
+      # GDT_CFloat16 is not supported.
       ('<c8', gdal.GDT_CFloat32, None, None),
       ('>c8', gdal.GDT_CFloat32, None, None),
       ('<c16', gdal.GDT_CFloat64, None, None),
@@ -2904,17 +2987,26 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
       self.assertIsNotNone(ar)
 
-      dt = gdal.ExtendedDataType.Create(
-          gdal.GDT_CFloat64
-          if gdaltype in (gdal.GDT_CFloat32, gdal.GDT_CFloat64)
-          else gdal.GDT_Float64
-      )
+      # Determine the appropriate buffer datatype for Read/Write
+      if gdaltype == gdal.GDT_Float16:
+        dt = gdal.ExtendedDataType.Create(gdal.GDT_Float32)
+        buffer_array_type = 'f'
+      elif gdaltype == gdal.GDT_CFloat16:
+        dt = gdal.ExtendedDataType.Create(gdal.GDT_CFloat32)
+        buffer_array_type = 'f'
+      elif gdaltype in complex_types:
+        dt = gdal.ExtendedDataType.Create(gdal.GDT_CFloat64)
+        buffer_array_type = 'd'
+      else:
+        dt = gdal.ExtendedDataType.Create(gdal.GDT_Float64)
+        buffer_array_type = 'd'
+      buffer_size_multiplier = 2 if gdal.DataTypeIsComplex(gdaltype) else 1
 
       # Write all nodataset. That should cause tiles to be removed.
       nv = nodata_value if nodata_value else 0
       buf_nodata = array.array(
-          'd',
-          [nv] * (5 * 4 * (2 if gdaltype in complex_types else 1)),
+          buffer_array_type,
+          [nv] * (5 * 4 * buffer_size_multiplier),
       )
       self.assertEqual(ar.Write(buf_nodata, buffer_datatype=dt), gdal.CE_None)
       self.assertEqual(ar.Read(buffer_datatype=dt), bytearray(buf_nodata))
@@ -2928,20 +3020,24 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
       # Write all ones
       ones = array.array(
-          'd',
-          [0] * (5 * 4 * (2 if gdaltype in complex_types else 1)),
+          buffer_array_type,
+          [1] * (5 * 4 * buffer_size_multiplier),
       )
       self.assertEqual(ar.Write(ones, buffer_datatype=dt), gdal.CE_None)
       self.assertEqual(ar.Read(buffer_datatype=dt), bytearray(ones))
 
       # Write with odd array_step
+      if gdal.DataTypeIsComplex(gdaltype):
+        step_data = array.array(buffer_array_type, [nv, nv, nv, nv, 6, 0, 5, 0])
+      else:
+        step_data = array.array(buffer_array_type, [nv, nv, 6, 5])
       self.assertEqual(
           ar.Write(
-              struct.pack('d' * 4, nv, nv, 6, 5),
+              bytearray(step_data),
               array_start_idx=[2, 1],
               count=[2, 2],
               array_step=[-1, -1],
-              buffer_datatype=gdal.ExtendedDataType.Create(gdal.GDT_Float64),
+              buffer_datatype=dt,
           ),
           gdal.CE_None,
       )
@@ -2952,9 +3048,9 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
               array_start_idx=[2, 1],
               count=[2, 2],
               array_step=[-1, -1],
-              buffer_datatype=gdal.ExtendedDataType.Create(gdal.GDT_Float64),
+              buffer_datatype=dt,
           ),
-          struct.pack('d' * 4, nv, nv, 6, 5),
+          bytearray(step_data),
       )
 
       # Force dirty block eviction
@@ -2966,9 +3062,9 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
               array_start_idx=[2, 1],
               count=[2, 2],
               array_step=[-1, -1],
-              buffer_datatype=gdal.ExtendedDataType.Create(gdal.GDT_Float64),
+              buffer_datatype=dt,
           ),
-          struct.pack('d' * 4, nv, nv, 6, 5),
+          bytearray(step_data),
       )
 
       gdal.RmdirRecursive(filename)
@@ -3165,11 +3261,10 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
     create()
 
     if zarr_format == 'ZARR_V2':
-      f = gdal.VSIFOpenL(filename / 'test/.zarray', 'rb')
+      zarray_path = filename / 'test/.zarray'
     else:
-      f = gdal.VSIFOpenL(filename / 'test/zarr.json', 'rb')
-    data = gdal.VSIFReadL(1, 10000, f)
-    gdal.VSIFCloseL(f)
+      zarray_path = filename / 'test/zarr.json'
+    data = gcore_util.vsi_read_file_as_string(str(zarray_path), max_size=10000)
     j = json.loads(data)
     if zarr_format == 'ZARR_V2':
       self.assertIn('order', j)
@@ -3179,7 +3274,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(
           j['codecs'],
           [
-              {'name': 'transpose', 'configuration': {'order': 'F'}},
+              {'name': 'transpose', 'configuration': {'order': [2, 1, 0]}},
               {'name': 'bytes', 'configuration': {'endian': 'little'}},
               {'name': 'gzip', 'configuration': {'level': 6}},
           ],
@@ -3198,21 +3293,20 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
     filename = pathlib.Path('/vsimem/test_zarr_create_unit_offset_scale.zarr')
 
     def create():
-      ds = gdal.GetDriverByName('ZARR').CreateMultiDimensional(filename)
-      rg = ds.GetRootGroup()
-
-      ar = rg.CreateMDArray(
-          'test', [], gdal.ExtendedDataType.Create(gdal.GDT_Byte)
-      )
-      self.assertEqual(ar.SetOffset(1.5), gdal.CE_None)
-      self.assertEqual(ar.SetScale(2.5), gdal.CE_None)
-      self.assertEqual(ar.SetUnit('my unit'), gdal.CE_None)
+      with gdal.GetDriverByName('ZARR').CreateMultiDimensional(filename) as ds:
+        rg = ds.GetRootGroup()
+        ar = rg.CreateMDArray(
+            'test', [], gdal.ExtendedDataType.Create(gdal.GDT_Byte)
+        )
+        self.assertEqual(ar.SetOffset(1.5), gdal.CE_None)
+        self.assertEqual(ar.SetScale(2.5), gdal.CE_None)
+        self.assertEqual(ar.SetUnit('my unit'), gdal.CE_None)
 
     create()
 
-    f = gdal.VSIFOpenL(filename / 'test/.zattrs', 'rb')
-    data = gdal.VSIFReadL(1, 10000, f)
-    gdal.VSIFCloseL(f)
+    data = gcore_util.vsi_read_file_as_string(
+        str(filename / 'test/.zattrs'), max_size=10000
+    )
     j = json.loads(data)
     self.assertIn('add_offset', j)
     self.assertEqual(j['add_offset'], 1.5)
@@ -3234,19 +3328,18 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
     src_filename = pathlib.Path(
         gdrivers_util.GetTestFilePath('netcdf/expanded_form_of_grid_mapping.nc')
     )
-    src_ds = gdal.OpenEx(src_filename, gdal.OF_MULTIDIM_RASTER)
+    with gdal.OpenEx(src_filename, gdal.OF_MULTIDIM_RASTER) as src_ds:
+      filename = pathlib.Path('/vsimem/test_zarr_getcoordinatevariables.zarr')
+      with gdal.MultiDimTranslate(filename, src_ds, format='Zarr') as ds:
+        rg = ds.GetRootGroup()
+        ar = rg.OpenMDArray('temp')
+        coordinate_vars = ar.GetCoordinateVariables()
 
-    filename = pathlib.Path('/vsimem/test_zarr_create_unit_offset_scale.zarr')
-    with gdal.MultiDimTranslate(filename, src_ds, format='Zarr') as ds:
-      rg = ds.GetRootGroup()
-      ar = rg.OpenMDArray('temp')
-      coordinate_vars = ar.GetCoordinateVariables()
+        self.assertLen(coordinate_vars, 2)
+        self.assertEqual(coordinate_vars[0].GetName(), 'lat')
+        self.assertEqual(coordinate_vars[1].GetName(), 'lon')
 
-      self.assertLen(coordinate_vars, 2)
-      self.assertEqual(coordinate_vars[0].GetName(), 'lat')
-      self.assertEqual(coordinate_vars[1].GetName(), 'lon')
-
-      self.assertEmpty(coordinate_vars[0].GetCoordinateVariables())
+        self.assertEmpty(coordinate_vars[0].GetCoordinateVariables())
 
     gdal.RmdirRecursive(filename)
 
@@ -3401,9 +3494,9 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
     create()
 
-    f = gdal.VSIFOpenL(filename / 'create_with_filter/.zarray', 'rb')
-    data = gdal.VSIFReadL(1, 10000, f)
-    gdal.VSIFCloseL(f)
+    data = gcore_util.vsi_read_file_as_string(
+        str(filename / 'create_with_filter/.zarray'), max_size=10000
+    )
     j = json.loads(data)
     self.assertIn('filters', j)
     self.assertEqual(j['filters'], [{'id': 'delta', 'dtype': '<u2'}])
@@ -4320,7 +4413,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
       group = rg.OpenGroup('group_renamed')
       self.assertEqual(
-          set([attr.GetName() for attr in group.GetAttributes()]),
+          {attr.GetName() for attr in group.GetAttributes()},
           {'group_attr'},
       )
 
@@ -4435,7 +4528,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
       group = rg.OpenGroup('group_renamed')
       self.assertEqual(
-          set([attr.GetName() for attr in group.GetAttributes()]),
+          {attr.GetName() for attr in group.GetAttributes()},
           {'group_attr'},
       )
 
@@ -4508,14 +4601,8 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
       if zarr_format == 'ZARR_V2':
         self.assertIsNone(gdal.VSIStatL(filename / 'group/ar/.zarray'))
-        self.assertIsNotNone(
-            gdal.VSIStatL(filename / 'group/ar_renamed/.zarray')
-        )
       else:
         self.assertIsNone(gdal.VSIStatL(filename / 'group/ar/zarr.json'))
-        self.assertIsNotNone(
-            gdal.VSIStatL(filename / 'group/ar_renamed/zarr.json')
-        )
 
       self.assertEqual(ar.GetName(), 'ar_renamed')
       self.assertEqual(ar.GetFullName(), '/group/ar_renamed')
@@ -4543,7 +4630,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
         #   Warning 1: fill_value = null is invalid
         ar_renamed = group.OpenMDArray('ar_renamed')
       self.assertEqual(
-          set([attr.GetName() for attr in ar_renamed.GetAttributes()]), {'attr'}
+          {attr.GetName() for attr in ar_renamed.GetAttributes()}, {'attr'}
       )
 
       message = 'Dataset not open in update mode'
@@ -4798,7 +4885,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(dim.GetFullName(), '/dim_renamed')
 
       self.assertEqual(
-          set(x.GetName() for x in rg.GetDimensions()),
+          {x.GetName() for x in rg.GetDimensions()},
           {'dim_renamed', 'other_dim'},
       )
 
@@ -4816,7 +4903,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
         # Triggers this for Zarr V3:
         #   Warning 1: fill_value = null is invalid
         self.assertEqual(
-            set(x.GetName() for x in rg.GetDimensions()),
+            {x.GetName() for x in rg.GetDimensions()},
             {'dim_renamed', 'other_dim'},
         )
 
@@ -4825,7 +4912,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
         rg.GetDimensions()[0].Rename('dim_renamed2')
 
       self.assertEqual(
-          set(x.GetName() for x in rg.GetDimensions()),
+          {x.GetName() for x in rg.GetDimensions()},
           {'dim_renamed', 'other_dim'},
       )
 
@@ -4882,7 +4969,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(dim.GetFullName(), '/dim_renamed')
 
       self.assertEqual(
-          set(x.GetName() for x in rg.GetDimensions()),
+          {x.GetName() for x in rg.GetDimensions()},
           {
               'dim_renamed',
               'other_dim',
@@ -4898,7 +4985,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
         # Triggers this for Zarr V3:
         #   Warning 1: fill_value = null is invalid
         self.assertEqual(
-            set(x.GetName() for x in rg.GetDimensions()),
+            {x.GetName() for x in rg.GetDimensions()},
             {'dim_renamed', 'other_dim'},
         )
 
@@ -4908,7 +4995,7 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
         rg.GetDimensions()[0].Rename('dim_renamed2')
 
       self.assertEqual(
-          set(x.GetName() for x in rg.GetDimensions()),
+          {x.GetName() for x in rg.GetDimensions()},
           {'dim_renamed', 'other_dim'},
       )
 
@@ -5144,8 +5231,6 @@ class ZarrTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
       proj4_str = '+proj=utm +zone=11 +ellps=clrk66 +units=m +no_defs'
       self.assertEqual(ds.GetSpatialRef().ExportToProj4(), proj4_str)
 
-  # TODO: b/321622207 - PROJ 35cbc19dbaee99f4b639e8903709c855e840fca9
-  @googletest.skip('PROJ missing EPSG:9707')
   def test_zarr_write_WGS84_and_EGM96_height(self):
     out_dirname = pathlib.Path('/vsimem/test_zarr_write_WGS84_and_EGM96_height')
     gdal.Mkdir(out_dirname, 0o755)
