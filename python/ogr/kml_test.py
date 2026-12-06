@@ -125,9 +125,7 @@ class OgrKmlTest(parameterized.TestCase, gdaltest.TestCase):
     assert driver is not None
     self.driver: gdal.Driver = driver
     vsi_dir = self.enter_context(
-        gcore_util.VsimemCleanupDir(
-            f'/vsimem/kml_test/{self._testMethodName}'
-        )
+        gcore_util.VsimemCleanupDir(f'/vsimem/kml_test/{self._testMethodName}')
     )
     self.vsimem_dir = pathlib.PurePosixPath(vsi_dir)
     self.assertEqual(gdal.MkdirRecursive(str(self.vsimem_dir), 0o755), 0)
@@ -151,7 +149,9 @@ class OgrKmlTest(parameterized.TestCase, gdaltest.TestCase):
 
   def _write_vsimem_kml(self, filename: str, content: str) -> str:
     filepath = str(self.vsimem_dir / filename)
-    gdal.FileFromMemBuffer(filepath, content.encode('utf-8'))
+    self.assertEqual(
+        gdal.FileFromMemBuffer(filepath, content.encode('utf-8')), 0
+    )
     return filepath
 
   def _read_vsimem_text(self, filepath: str) -> str:
@@ -229,7 +229,9 @@ class OgrKmlTest(parameterized.TestCase, gdaltest.TestCase):
       layer = src.GetLayer(0)
       self.assertEqual(layer.GetName(), 'Layer #0')
       self.assertEqual(layer.GetGeomType(), ogr.wkbPoint)
-      self.assertIsSame(layer.GetSpatialRef(), self._wgs84_srs())
+      srs = layer.GetSpatialRef()
+      self.assertIsNotNone(srs)
+      self.assertIsSame(srs, self._wgs84_srs())
       feature = layer.GetNextFeature()
       self.assertIsNotNone(feature)
       self.assertEqual(feature.GetField('Name'), 'Clipperton Island')
@@ -730,7 +732,9 @@ class OgrKmlTest(parameterized.TestCase, gdaltest.TestCase):
       self.assertFalse(layer.TestCapability(ogr.OLCSequentialWrite))
       self.assertFalse(layer.TestCapability(ogr.OLCCreateField))
       self.assertFalse(layer.TestCapability(ogr.OLCFastFeatureCount))
-      self.assertIsSame(layer.GetSpatialRef(), self._wgs84_srs())
+      srs = layer.GetSpatialRef()
+      self.assertIsNotNone(srs)
+      self.assertIsSame(srs, self._wgs84_srs())
 
       extent = layer.GetExtent()
       self.assertAlmostEqual(extent[0], -122.0857667006183, delta=1e-7)
@@ -876,8 +880,9 @@ class OgrKmlTest(parameterized.TestCase, gdaltest.TestCase):
       self.assertEqual(src.GetLayerCount(), 1)
       layer = src.GetLayer(0)
       self.assertEqual(layer.GetName(), 'lyr')
-      # TODO: b/335317901 - Assert strfield/intfield/realfield once GDAL adds
-      # KML SchemaData read support (current pinned driver ignores SchemaData).
+      # The Expat-based KML driver is legacy/maintenance-only and ignores
+      # SchemaData on read (full SchemaData reading lives in LIBKML, which
+      # Google3 does not enable), so only default fields are exposed.
       defn = layer.GetLayerDefn()
       field_names = [
           defn.GetFieldDefn(i).GetName() for i in range(defn.GetFieldCount())

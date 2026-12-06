@@ -674,7 +674,7 @@ class VrtTest(parameterized.TestCase, gdaltest.TestCase):
       self.assertIn('not declared as numeric fields', gdal.GetLastErrorMsg())
       self.assertEqual(ret, 1)
 
-    _write_vsi_text(vsi_dir / 'test.csvt', 'Real,String,Real,String\n')
+    _write_vsi_text(vsi_dir / 'test.csvt', 'Real,String,Real,String,String\n')
     gdal.ErrorReset()
     with gdal.OpenEx(vrt_xml, gdal.OF_VECTOR | gdal.OF_READONLY) as vrt_ds:
       vrt_lyr = vrt_ds.GetLayerByName('test')
@@ -2913,7 +2913,7 @@ class VrtTest(parameterized.TestCase, gdaltest.TestCase):
   def test_nullable_fields_and_geom_fields(self) -> None:
     # Upstream: test_ogr_vrt_35
     vsi_dir = self._make_vsi_dir()
-    _write_vsi_text(vsi_dir / 'test.csv', 'c1,c2,WKT,WKT2\n1,,"POINT(2 49),"\n')
+    _write_vsi_text(vsi_dir / 'test.csv', 'c1,c2,WKT,WKT2\n1,,"POINT(2 49)",\n')
     vrt1_path = _write_vsi_text(
         vsi_dir / 'test.vrt',
         """<OGRVRTDataSource>
@@ -2942,11 +2942,20 @@ class VrtTest(parameterized.TestCase, gdaltest.TestCase):
           self.subTest(vrt_path=vrt_path),
           gdal.OpenEx(vrt_path, gdal.OF_VECTOR | gdal.OF_READONLY) as ds,
       ):
-        defn = ds.GetLayerByName('test').GetLayerDefn()
+        lyr = ds.GetLayerByName('test')
+        defn = lyr.GetLayerDefn()
         self.assertEqual(defn.GetFieldDefn(0).IsNullable(), 0)
         self.assertEqual(defn.GetFieldDefn(1).IsNullable(), 1)
         self.assertEqual(defn.GetGeomFieldDefn(0).IsNullable(), 0)
         self.assertEqual(defn.GetGeomFieldDefn(1).IsNullable(), 1)
+
+        feat = lyr.GetNextFeature()
+        self.assertIsNotNone(feat)
+        self.assertEqual(feat['c1'], 1)
+        # Empty CSV cell parses as '' -> 0 without EMPTY_STRING_AS_NULL.
+        self.assertEqual(feat['c2'], 0)
+        self._assert_feature_geom_fields(feat, ('POINT (2 49)', None))
+        self.assertIsNone(lyr.GetNextFeature())
 
   def test_field_alternative_name_and_comment(self) -> None:
     # Upstream: test_ogr_vrt_alternative_name_comment

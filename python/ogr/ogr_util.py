@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,27 +19,25 @@ available, and where to find test files.
 
 Rewrite of GDALTest class:
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/pymod/gdaltest.py#L284
+https://github.com/OSGeo/gdal/blob/master/autotest/pymod/gdaltest.py
 """
 
 import datetime
-from optparse import OptionParser
+import optparse
 import os
-import sys
 import unittest
 
+from absl import flags
+from absl import logging
 from osgeo import gdal
 from osgeo import ogr
-import six
-import gflags as flags
-import logging
-from autotest2.gcore import gcore_util
+
+from google3.third_party.gdal.autotest2.python import gdaltest
+from google3.third_party.gdal.autotest2.python.gcore import gcore_util
+
 
 FLAGS = flags.FLAGS
 
-
-drivers = [ogr.GetDriver(driver_num).name.lower()
-           for driver_num in range(ogr.GetDriverCount())]
 
 AERONAVFAA_DRIVER = 'aeronavfaa'
 ARCGEN_DRIVER = 'arcgen'
@@ -55,6 +53,8 @@ EDIGEO_DRIVER = 'edigeo'
 ELASTICSEARCH_DRIVER = 'elasticsearch'
 GEOCONCEPT_DRIVER = 'geoconcept'
 GEOJSON_DRIVER = 'geojson'
+ESRIJSON_DRIVER = 'erijson'
+TOPOJSON_DRIVER = 'topojson'
 GEOMEDIA_DRIVER = 'geomedia'
 GEORSS_DRIVER = 'georss'
 GFT_DRIVER = 'gft'
@@ -72,7 +72,6 @@ INTERLIS2_DRIVER = 'interlis 2'
 KML_DRIVER = 'kml'
 LIBKML_DRIVER = 'libkml'
 MAPINFO_DRIVER = 'mapinfo file'
-MEMORY_DRIVER = 'memory'
 MSSQLSPATIAL_DRIVER = 'mssqlspatial'
 MYSQL_DRIVER = 'mysql'
 NAS_DRIVER = 'nas'
@@ -100,7 +99,7 @@ SXF_DRIVER = 'sxf'
 TIGER_DRIVER = 'tiger'
 UK_NTF_DRIVER = 'uk .ntf'
 VFK_DRIVER = 'vfk'
-VRT_DRIVER = 'vrt'
+VRT_DRIVER = 'ogr_vrt'
 WALK_DRIVER = 'walk'
 WASP_DRIVER = 'wasp'
 WFS_DRIVER = 'wfs'
@@ -134,7 +133,7 @@ def SkipIfDriverMissing(driver_name):
     return obj
 
   debug = gdal.GetConfigOption('CPL_DEBUG')
-  if driver_name not in drivers:
+  if gdal.GetDriverByName(driver_name) is None:
     if debug:
       logging.info('Debug: Skipping test.  Driver not found: %s', driver_name)
     return unittest.case.skip('Skipping "%s" driver dependent test.' %
@@ -147,17 +146,15 @@ def SkipIfDriverMissing(driver_name):
 def GetTestFilePath(filename):
   return os.path.join(
       FLAGS.test_srcdir,
-      'autotest2/ogr/testdata',
-             os.path.split(os.path.abspath(__file__))[0],
-             'testdata',
+      'google3/third_party/gdal/autotest2/python/ogr/testdata',
       filename
   )
 
 
-class DriverTestCase(unittest.TestCase):
+class DriverTestCase(gdaltest.TestCase):
 
-  def setUp(self, driver_name, ext):
-    super(DriverTestCase, self).setUp()
+  def setUp(self, driver_name, ext):  # pyrefly: ignore[bad-override]
+    super().setUp()
 
     assert driver_name
     self.driver_name = driver_name.lower()
@@ -172,13 +169,13 @@ class DriverTestCase(unittest.TestCase):
     self.src = ogr.Open(filepath, update)
     self.assertIsNotNone(self.src)
     if check_driver:
-      self.assertEqual(self.src.GetDriver().name.lower(), self.driver_name)
+      self.assertEqual(self.src.GetDriver().ShortName.lower(), self.driver_name)
 
     return self.src
 
   def CheckFeaturesAgainstList(self, layer, field_name, value_list):
     # This is a mutation of check_features_against_list in
-    # http://trac.osgeo.org/gdal/browser/trunk/autotest/pymod/ogrtest.py
+    # https://github.com/OSGeo/gdal/blob/master/autotest/pymod/ogrtest.py
     field_index = layer.GetLayerDefn().GetFieldIndex(field_name)
     self.assertGreaterEqual(field_index, 0,
                             'Did not find required field ' + field_name)
@@ -194,7 +191,7 @@ class DriverTestCase(unittest.TestCase):
           feat,
           'Got only %d features, not the expected %d features.' %
           (i, len(value_list)))
-      if isinstance(v, six.string_types):
+      if isinstance(v, str):
         self.assertEqual(feat.GetFieldAsString(field_index), v)
       elif isinstance(v, datetime.datetime):
         self.assertEqual(
@@ -207,7 +204,7 @@ class DriverTestCase(unittest.TestCase):
 
   def CheckFeatureGeometry(self, feat, geom, max_error=0.0001):
     # This is a mutation of check_feature_geometry in
-    # http://trac.osgeo.org/gdal/browser/trunk/autotest/pymod/ogrtest.py
+    # https://github.com/OSGeo/gdal/blob/master/autotest/pymod/ogrtest.py
 
     try:
       f_geom = feat.GetGeometryRef()
@@ -218,7 +215,7 @@ class DriverTestCase(unittest.TestCase):
       # TypeError: Geometry_GetGeometryRef() takes exactly 2 arguments (1 given)
       f_geom = feat
 
-    if isinstance(geom, six.string_types):
+    if isinstance(geom, str):
       geom = ogr.CreateGeometryFromWkt(geom)
     else:
       geom = geom.Clone()
@@ -229,31 +226,37 @@ class DriverTestCase(unittest.TestCase):
     if f_geom is None and geom is not None:
       self.fail('expected geometry but got NULL.')
 
-    self.assertEquals(f_geom.GetGeometryName(),
-                      geom.GetGeometryName(),
-                      'geometry names do not match: %s != %s' %
-                      (f_geom.GetGeometryName(), geom.GetGeometryName()))
-
-    self.assertEquals(
-        f_geom.GetGeometryCount(), geom.GetGeometryCount(),
-        'sub-geometry counts do not match')
+    self.assertEqual(
+        f_geom.GetGeometryName(),  # pyrefly: ignore[missing-attribute]
+        geom.GetGeometryName(),  # pyrefly: ignore[missing-attribute]
+        'geometry names do not match: %s != %s'
+        % (f_geom.GetGeometryName(), geom.GetGeometryName()),  # pyrefly: ignore[missing-attribute]
+    )
 
     self.assertEqual(
-        f_geom.GetPointCount(), geom.GetPointCount(),
-        'point counts do not match')
+        f_geom.GetGeometryCount(),  # pyrefly: ignore[missing-attribute]
+        geom.GetGeometryCount(),  # pyrefly: ignore[missing-attribute]
+        'sub-geometry counts do not match',
+    )
 
-    if f_geom.GetGeometryCount() > 0:
-      count = f_geom.GetGeometryCount()
+    self.assertEqual(
+        f_geom.GetPointCount(),  # pyrefly: ignore[missing-attribute]
+        geom.GetPointCount(),  # pyrefly: ignore[missing-attribute]
+        'point counts do not match',
+    )
+
+    if f_geom.GetGeometryCount() > 0:  # pyrefly: ignore[missing-attribute]
+      count = f_geom.GetGeometryCount()  # pyrefly: ignore[missing-attribute]
       for i in range(count):
-        self.CheckFeatureGeometry(f_geom.GetGeometryRef(i),
-                                  geom.GetGeometryRef(i),
-                                  max_error)
+        self.CheckFeatureGeometry(
+            f_geom.GetGeometryRef(i), geom.GetGeometryRef(i), max_error  # pyrefly: ignore[missing-attribute]
+        )
     else:
-      count = f_geom.GetPointCount()
+      count = f_geom.GetPointCount()  # pyrefly: ignore[missing-attribute]
       for i in range(count):
-        self.assertAlmostEqual(f_geom.GetX(i), geom.GetX(i), delta=max_error)
-        self.assertAlmostEqual(f_geom.GetY(i), geom.GetY(i), delta=max_error)
-        self.assertAlmostEqual(f_geom.GetZ(i), geom.GetZ(i), delta=max_error)
+        self.assertAlmostEqual(f_geom.GetX(i), geom.GetX(i), delta=max_error)  # pyrefly: ignore[missing-attribute]
+        self.assertAlmostEqual(f_geom.GetY(i), geom.GetY(i), delta=max_error)  # pyrefly: ignore[missing-attribute]
+        self.assertAlmostEqual(f_geom.GetZ(i), geom.GetZ(i), delta=max_error)  # pyrefly: ignore[missing-attribute]
 
   def CheckLayer(self, layer, name, feature_count, layer_type, fields_count,
                  bbox):
@@ -269,8 +272,9 @@ class DriverTestCase(unittest.TestCase):
       bbox: Expected bounding box as (xmin, xmax, ymin, ymax).
     """
     self.assertIsNotNone(layer)
-    self.assertEqual(layer.GetName(), name, '"%s" != "%s"' % (layer.GetName(),
-                                                              name))
+    self.assertEqual(
+        layer.GetName(), name, '"{}" != "{}"'.format(layer.GetName(), name)
+    )
     self.assertEqual(layer.GetFeatureCount(), feature_count)
     layer_defn = layer.GetLayerDefn()
     self.assertIsNotNone(layer_defn)
@@ -282,7 +286,7 @@ class DriverTestCase(unittest.TestCase):
 
 
 def CreateParser():
-  parser = OptionParser()
+  parser = optparse.OptionParser()
   parser.add_option('-t', '--temp-dir', default=os.getcwd(),
                     help='Where to put temporary files.',
                     metavar='DIR')
@@ -298,7 +302,7 @@ def CreateParser():
 
 def Setup(options):
   if options.verbose:
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.INFO)  # pyrefly: ignore[missing-attribute]
 
   options.temp_dir = os.path.abspath(options.temp_dir)
   gdal.SetConfigOption('CPL_TMPDIR', options.temp_dir)

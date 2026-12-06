@@ -1961,8 +1961,6 @@ class OgrShapefileTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
   def test_ogr_shape_50(self) -> None:
     with ogr.Open(ogr_util.GetTestFilePath('shape/chinese.dbf')) as ds:
-      if ds is None:
-        self.skipTest('Cannot open chinese.dbf')
       lyr = ds.GetLayer(0)
       reconv_possible = lyr.TestCapability(ogr.OLCStringsAsUTF8) == 1
 
@@ -4057,18 +4055,7 @@ class OgrShapefileTest(ogr_util.DriverTestCase, parameterized.TestCase):
         lyr = ds.GetLayer(0)
         srs = lyr.GetSpatialRef()
         self.assertEqual(srs.GetAuthorityCode(None), '3763')
-        # In older EPSG registries, EPSG:3763 used base geographic CRS
-        # EPSG:4258 (ETRS89), so OGRSpatialReference::AutoIdentifyEPSG()
-        # stripped the zero TOWGS84 and produced a plain PROJCRS without
-        # BOUNDCRS. In newer EPSG registries (including google3's PROJ),
-        # EPSG:3763 uses base geographic CRS EPSG:11108 (ETRS89-PRT [1995]),
-        # which is not matched by the EPSG:4258 check in GDAL's
-        # ogrspatialreference.cpp, so WKT2 retains the BOUNDCRS.
-        if srs.GetAuthorityCode('GEOGCS') == '4258':
-          self.assertNotIn('BOUNDCRS', srs.ExportToWkt(['FORMAT=WKT2']))
-        else:
-          self.assertEqual(srs.GetAuthorityCode('GEOGCS'), '11108')
-          self.assertIn('BOUNDCRS', srs.ExportToWkt(['FORMAT=WKT2']))
+        self.assertNotIn('BOUNDCRS', srs.ExportToWkt(['FORMAT=WKT2']))
 
   @parameterized.named_parameters(
       ('in_place_yes', 'YES'),
@@ -4741,7 +4728,7 @@ class OgrShapefileTest(ogr_util.DriverTestCase, parameterized.TestCase):
         ds.CreateLayer('test2', sr, ogr.wkbNone)
 
   @unittest.skip(
-      'b/335317901: OGRShapeDataSource::Recompress comparator in '
+      'OGRShapeDataSource::Recompress comparator in '
       'ogrshapedatasource.cpp:1629 violates strict weak ordering'
   )
   def test_ogr_shape_114_shz(self) -> None:

@@ -124,7 +124,7 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
         ('table2.baz', ogr.OFTString),
     ]
     layer_defn = layer.GetLayerDefn()
-    self.assertEqual(layer_defn.GetFieldCount(), len(expected_fields))
+    self.assertLen(expected_fields, layer_defn.GetFieldCount())
     for i, (field_name, field_type) in enumerate(expected_fields):
       fld_defn = layer_defn.GetFieldDefn(i)
       self.assertEqual(fld_defn.GetName(), field_name)
@@ -257,6 +257,9 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
       files.append('gml/ionic_wfs.gfs')
     tempdir = self._copy_testdata(files)
     gml_path = os.path.join(tempdir, 'ionic_wfs.gml')
+    if use_gfs:
+      gfs_path = os.path.join(tempdir, 'ionic_wfs.gfs')
+      self._touch_newer(gfs_path, gml_path)
 
     with ogr.Open(gml_path) as ds:
       self.assertEqual(ds.GetLayerCount(), 1)
@@ -321,27 +324,29 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
     with ogr.Open(os.path.join(tempdir, 'ticket_2349_test_1.gml')) as ds:
       layer = ds.GetLayerByName('MyPolyline')
       layer.SetAttributeFilter('height > 300')
-      layer.GetNextFeature()
+      self.assertIsNone(layer.GetNextFeature())
 
   def test_ogr_gml_6(self) -> None:
-    filenames = [
-        'test_point1.gml',
-        'test_point2.gml',
-        'test_point3.gml',
-        'test_point4.gml',
-    ]
-    tempdir = self._copy_testdata([f'gml/{name}' for name in filenames])
-    for filename in filenames:
-      fids: list[int] = []
-      with ogr.Open(os.path.join(tempdir, filename)) as ds:
-        layer = ds.GetLayer()
-        feat = layer.GetNextFeature()
-        while feat is not None:
-          fid = feat.GetFID()
-          self.assertGreaterEqual(fid, 0)
-          self.assertNotIn(fid, fids)
-          fids.append(fid)
+    expected_counts = {
+        'test_point1.gml': 5,
+        'test_point2.gml': 5,
+        'test_point3.gml': 4,
+        'test_point4.gml': 4,
+    }
+    tempdir = self._copy_testdata([f'gml/{name}' for name in expected_counts])
+    for filename, expected_count in expected_counts.items():
+      with self.subTest(filename=filename):
+        fids: list[int] = []
+        with ogr.Open(os.path.join(tempdir, filename)) as ds:
+          layer = ds.GetLayer()
           feat = layer.GetNextFeature()
+          while feat is not None:
+            fid = feat.GetFID()
+            self.assertGreaterEqual(fid, 0)
+            self.assertNotIn(fid, fids)
+            fids.append(fid)
+            feat = layer.GetNextFeature()
+        self.assertLen(fids, expected_count)
 
   def test_ogr_gml_7(self) -> None:
     tempdir = self._copy_testdata(['gml/test_point.gml', 'gml/test_point.xsd'])
@@ -829,11 +834,12 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
     tempdir = self.create_tempdir().full_path
     out_gml = os.path.join(tempdir, 'ogr_gml_26.gml')
     src_shp = ogr_util.GetTestFilePath('shape/poly/poly.shp')
-    gdal.VectorTranslate(
+    with gdal.VectorTranslate(
         out_gml,
         src_shp,
         options=['-f', 'GML', '-dsco', 'FORMAT=GML2', '-zfield', 'eas_id'],
-    )
+    ) as _:
+      pass
     with open(out_gml, 'rt', encoding='utf-8') as f:
       content = f.read()
     self.assertIn(
@@ -849,11 +855,12 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
     tempdir = self.create_tempdir().full_path
     out_gml = os.path.join(tempdir, 'ogr_gml_27.gml')
     src_shp = ogr_util.GetTestFilePath('shape/poly/poly.shp')
-    gdal.VectorTranslate(
+    with gdal.VectorTranslate(
         out_gml,
         src_shp,
         options=['-f', 'GML', '-dsco', 'FORMAT=GML3', '-zfield', 'eas_id'],
-    )
+    ) as _:
+      pass
     with open(out_gml, 'rt', encoding='utf-8') as f:
       content = f.read()
     self.assertIn(
@@ -867,8 +874,9 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
   def test_ogr_gml_28(self) -> None:
     tempdir = self.create_tempdir().full_path
     out_gml = os.path.join(tempdir, 'ogr_gml_28.gml')
-    src_dbf = ogr_util.GetTestFilePath('idlink.dbf')
-    gdal.VectorTranslate(out_gml, src_dbf, format='GML')
+    src_dbf = ogr_util.GetTestFilePath('shape/idlink.dbf')
+    with gdal.VectorTranslate(out_gml, src_dbf, format='GML') as _:
+      pass
 
     # Try with .xsd
     with ogr.Open(out_gml) as ds:
@@ -1441,7 +1449,7 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
     tempdir = self.create_tempdir().full_path
     out_gml = os.path.join(tempdir, 'ogr_gml_51.gml')
     src_shp = ogr_util.GetTestFilePath('shape/poly/poly.shp')
-    gdal.VectorTranslate(
+    with gdal.VectorTranslate(
         out_gml,
         src_shp,
         format='GML',
@@ -1450,7 +1458,8 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
             'WRITE_FEATURE_BOUNDED_BY=no',
             'STRIP_PREFIX=YES',
         ],
-    )
+    ) as _:
+      pass
     with open(out_gml, 'rt', encoding='utf-8') as f:
       content = f.read()
     self.assertIn('<FeatureCollection', content)
@@ -2850,7 +2859,7 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
       <ogr:geometryProperty><gml:Polygon><gml:outerBoundaryIs><gml:LinearRing><gml:coordinates>0,0 0,1 1,1 1,0 0,0</gml:coordinates></gml:LinearRing></gml:outerBoundaryIs></gml:Polygon></ogr:geometryProperty>
     </ogr:poly>
   </gml:featureMember>
-</<ogr:FeatureCollection>"""
+<ogr:FeatureCollection>"""
     with gcore_util.VsimemCleanupDir('/vsimem/ogr_gml_top_bounded_by'):
       filepath = '/vsimem/ogr_gml_top_bounded_by/test.xml'
       gdal.FileFromMemBuffer(filepath, xml_body)
@@ -3419,7 +3428,8 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
       with gcore_util.VsimemCleanupDir('/vsimem/ogr_gml_named_geom_field'):
         out_filename = '/vsimem/ogr_gml_named_geom_field/out.gml'
-        gdal.VectorTranslate(out_filename, ds, format='GML')
+        with gdal.VectorTranslate(out_filename, ds, format='GML') as _:
+          pass
         data = gcore_util.vsi_read_file_as_bytes(out_filename, max_size=10000)
 
     if has_srs:
@@ -3470,7 +3480,8 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
       with gcore_util.VsimemCleanupDir('/vsimem/ogr_gml_inconsistent_srs'):
         out_filename = '/vsimem/ogr_gml_inconsistent_srs/out.gml'
-        gdal.VectorTranslate(out_filename, ds, format='GML')
+        with gdal.VectorTranslate(out_filename, ds, format='GML') as _:
+          pass
         data = gcore_util.vsi_read_file_as_bytes(out_filename, max_size=10000)
 
     self.assertIn(b'<gml:boundedBy><gml:Null /></gml:boundedBy>', data)
@@ -5796,7 +5807,13 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
         + '<gml:MultiPolygon></gml:MultiPolygon>'
         + '</gml:geometryMember></gml:MultiGeometry>' * 32
     )
-    with gdal.quiet_errors(), self.assertRaises(Exception):
+    # Each enclosing MultiGeometry logs a GeometryCollection failure while
+    # unwinding, truncating the inner recursion-limit error out of CPL's
+    # 500-byte last-error buffer.
+    with gdal.quiet_errors(), self.assertRaisesRegex(
+        RuntimeError,
+        'GeometryCollection: Failed to get geometry in geometryMember',
+    ):
       ogr.CreateGeometryFromGML(gml_too_deep)
 
   @parameterized.named_parameters(
@@ -7054,6 +7071,18 @@ class OgrGmlTest(ogr_util.DriverTestCase, parameterized.TestCase):
     </gml:Surface>"""
     )
     self.assertIsNotNone(geom)
+    self.assertEqual(geom.GetGeometryType(), ogr.wkbCurvePolygon)
+    self.CheckFeatureGeometry(
+        geom,
+        'CURVEPOLYGON (COMPOUNDCURVE ('
+        '(821502.753690919 838825.332031005,'
+        '821194.727830006 839043.611480001),'
+        'CIRCULARSTRING (821194.727830006 839043.611480001,'
+        '821189.300657726 839045.184778624,'
+        '821185.877350006 839049.680380003),'
+        '(821185.877350006 839049.680380003,'
+        '821502.753690919 838825.332031005)))',
+    )
 
   def test_gml_OrientableCurve(self) -> None:
     gml_pos = (

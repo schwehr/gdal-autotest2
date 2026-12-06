@@ -1687,14 +1687,9 @@ class OpenFileGDBTest(parameterized.TestCase, gdaltest.TestCase):
   def test_open_dot_current_directory(self) -> None:
     # Upstream: test_ogr_openfilegdb_19
     curves_dir = self._test_file_path('fgdb/curves.gdb')
-    old_cwd = os.getcwd()
-    os.chdir(curves_dir)
-    try:
-      with self._open_gdb('.') as ds:
-        self.assertIsNotNone(ds)
-        self.assertEqual(ds.GetLayerCount(), 2)
-    finally:
-      os.chdir(old_cwd)
+    with contextlib.chdir(curves_dir), self._open_gdb('.') as ds:
+      self.assertIsNotNone(ds)
+      self.assertEqual(ds.GetLayerCount(), 2)
 
   @parameterized.named_parameters(
       dict(
@@ -2584,6 +2579,21 @@ class OpenFileGDBTest(parameterized.TestCase, gdaltest.TestCase):
           self.assertIsNotNone(feat)
           self.assertEqual(feat.GetFID(), expected_fid)
 
+      def assert_count_with_warning(
+          lyr: ogr.Layer, expected_count: int
+      ) -> None:
+        with _capture_errors() as records:
+          self.assertEqual(lyr.GetFeatureCount(), expected_count)
+        self.assertTrue(
+            any(
+                err_class == gdal.CE_Warning
+                and 'Due to partial reverse engineering of the format' in msg
+                for err_class, _, msg in records
+            ),
+            f'Expected partial reverse engineering warning for '
+            f'{lyr.GetName()}, got: {records!r}',
+        )
+
       for lyr_name, expected_fid in (
           ('with_holes_8_c', 334),
           ('with_holes_8_d', 277),
@@ -2591,25 +2601,13 @@ class OpenFileGDBTest(parameterized.TestCase, gdaltest.TestCase):
       ):
         with self.subTest(layer=lyr_name):
           lyr = ds.GetLayerByName(lyr_name)
-          gdal.ErrorReset()
-          with gdal.quiet_errors():
-            self.assertEqual(lyr.GetFeatureCount(), 1)
-          self.assertIn(
-              'Due to partial reverse engineering of the format',
-              gdal.GetLastErrorMsg(),
-          )
+          assert_count_with_warning(lyr, 1)
           feat = lyr.GetNextFeature()
           self.assertIsNotNone(feat)
           self.assertEqual(feat.GetFID(), expected_fid)
 
       lyr_f = ds.GetLayerByName('with_holes_8_f')
-      gdal.ErrorReset()
-      with gdal.quiet_errors():
-        self.assertEqual(lyr_f.GetFeatureCount(), 5)
-      self.assertIn(
-          'Due to partial reverse engineering of the format',
-          gdal.GetLastErrorMsg(),
-      )
+      assert_count_with_warning(lyr_f, 5)
       self.assertEqual(
           [feat.GetFID() for feat in lyr_f], [576, 1671, 2382, 3349, 4818]
       )

@@ -652,7 +652,7 @@ class MitabTest(parameterized.TestCase, gdaltest.TestCase):
       self.assertEqual(layer.GetLayerDefn().GetFieldDefn(0).GetName(), 'AREA')
 
   # Upstream: ogr_mitab_10
-  def test_read_mif_with_two_char_delimiter(self) -> None:
+  def test_read_mif_with_escaped_quotes(self) -> None:
     filepath = pathlib.Path(ogr_util.GetTestFilePath('mitab/small.mif'))
     self.assertTrue(filepath.exists())
     with self._open_mitab(filepath) as ds:
