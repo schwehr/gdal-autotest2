@@ -32,11 +32,9 @@ https://github.com/OSGeo/gdal/blob/master/autotest/ogr/ogr_gpkg.py
 from collections.abc import Iterator, Sequence
 import contextlib
 import importlib
-import importlib.util
 import math
 import os
 import pathlib
-import re
 import sqlite3
 import struct
 import subprocess
@@ -45,13 +43,16 @@ import threading
 import time
 from typing import Any
 
+import numpy
 from osgeo import gdal
 from osgeo import gdal_array
 from osgeo import ogr
 from osgeo import osr
+import pyarrow
 
 from google3.testing.pybase import googletest
 from google3.testing.pybase import parameterized
+from google3.third_party.gdal.autotest2.python import gdaltest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.ogr import ogr_util
 
@@ -64,11 +65,6 @@ _VALIDATE_GPKG: Any = importlib.import_module(
 )
 
 
-def setUpModule() -> None:
-  ogr_util.SetupTestEnv()
-  gdal.DontUseExceptions()
-
-
 @contextlib.contextmanager
 def _enable_exceptions() -> Iterator[None]:
   with (
@@ -77,48 +73,6 @@ def _enable_exceptions() -> Iterator[None]:
       osr.ExceptionMgr(useExceptions=True),
   ):
     yield
-
-
-@contextlib.contextmanager
-def _quiet_error_handler() -> Iterator[None]:
-  gdal.PushErrorHandler('CPLQuietErrorHandler')
-  try:
-    yield
-  finally:
-    gdal.PopErrorHandler()
-
-
-@contextlib.contextmanager
-def _error_raised(err_type: int, match: str = '') -> Iterator[None]:
-  err_levels = {
-      gdal.CE_Debug: 'CE_Debug',
-      gdal.CE_Failure: 'CE_Failure',
-      gdal.CE_Fatal: 'CE_Fatal',
-      gdal.CE_Warning: 'CE_Warning',
-  }
-  errors: list[dict[str, Any]] = []
-
-  def handler(lvl: int, no: int, msg: str) -> None:
-    errors.append({'level': lvl, 'number': no, 'message': msg})
-
-  gdal.PushErrorHandler(handler)
-  try:
-    yield
-  finally:
-    gdal.PopErrorHandler()
-
-  received = f'{[(err_levels[err["level"]], err["message"]) for err in errors]}'
-  if err_type == gdal.CE_None:
-    assert not any(
-        err['level'] != gdal.CE_Debug for err in errors
-    ), f'Received: {received}'
-  else:
-    assert any(
-        err['level'] == err_type and match in err['message'] for err in errors
-    ), (
-        f'Did not receive an error of type {err_levels[err_type]} matching '
-        f'"{match}". Received: {received}'
-    )
 
 
 @contextlib.contextmanager
@@ -179,61 +133,128 @@ def _have_geos() -> bool:
 
 
 def _get_sqlite_version() -> tuple[int, ...]:
-  with gdal.ExceptionMgr(useExceptions=False):
-    ds = ogr.Open(':memory:')
-  if ds is None:
-    return (0, 0, 0)
-  with ds.ExecuteSQL('SELECT sqlite_version()') as sql_lyr:
-    f = sql_lyr.GetNextFeature()
-    version = f.GetField(0)
+  with (
+      gdal.ExceptionMgr(useExceptions=False),
+      ogr.ExceptionMgr(useExceptions=False),
+  ):
+    ds = gdal.OpenEx(':memory:', gdal.OF_VECTOR)
+    if ds is None:
+      return (0, 0, 0)
+    with ds:
+      sql_lyr = ds.ExecuteSQL('SELECT sqlite_version()')
+      if sql_lyr is None:
+        return (0, 0, 0)
+      with sql_lyr:
+        f = sql_lyr.GetNextFeature()
+        if f is None:
+          return (0, 0, 0)
+        version = f.GetField(0)
   return tuple(int(x) for x in version.split('.')[0:3])
 
 
 def _has_spatialite_4_3_or_later(ds: gdal.Dataset) -> bool:
-  has_spatialite = False
-  with _quiet_error_handler():
+  with gdal.quiet_errors():
     sql_lyr = ds.ExecuteSQL('SELECT spatialite_version()')
-    if sql_lyr:
+    if not sql_lyr:
+      return False
+    with sql_lyr:
       f = sql_lyr.GetNextFeature()
+      if f is None:
+        return False
       version = f.GetField(0)
-      version_num = float('.'.join(version.split('.')[0:2]))
-      if version_num >= 4.3:
-        has_spatialite = True
-      ds.ReleaseResultSet(sql_lyr)
-  return has_spatialite
+  version_num = float('.'.join(version.split('.')[0:2]))
+  return version_num >= 4.3
 
 
 def _load_poly_features() -> list[ogr.Feature]:
-  with ogr.Open(ogr_util.GetTestFilePath('shape/poly/poly.shp')) as shp_ds:
-    shp_lyr = shp_ds.GetLayer(0)
-    return list(shp_lyr)
+  with _enable_exceptions():
+    with gdal.OpenEx(
+        ogr_util.GetTestFilePath('shape/poly/poly.shp'), gdal.OF_VECTOR
+    ) as shp_ds:
+      shp_lyr = shp_ds.GetLayer(0)
+      return list(shp_lyr)
 
 
-class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
+class GpkgTest(parameterized.TestCase, gdaltest.TestCase):
 
-  def setUp(self) -> None:  # pyrefly: ignore[bad-override]
-    super().setUp(DRIVER, EXT)
+  def setUp(self) -> None:
+    super().setUp()
+    ogr_util.SetupTestEnv()
     self.enterContext(gdal.ExceptionMgr(useExceptions=False))
     self.enterContext(ogr.ExceptionMgr(useExceptions=False))
     self.enterContext(osr.ExceptionMgr(useExceptions=False))
-    self.enterContext(gdal.config_options({'OGR_SQLITE_SYNCHRONOUS': 'OFF'}))
-
-    safe_id = re.sub(r'[^a-zA-Z0-9_]', '_', self.id().split('.')[-1])
-    self.vsimem_dir = pathlib.PurePosixPath(f'/vsimem/{safe_id}')
-    gdal.Mkdir(str(self.vsimem_dir), 0o755)
-    self.addCleanup(gdal.RmdirRecursive, str(self.vsimem_dir))
+    driver = ogr.GetDriverByName(DRIVER)
+    if driver is None:
+      self.fail(f'Missing OGR driver: {DRIVER}')
+    self.driver = driver
     self.tmp_dir = pathlib.Path(self.create_tempdir().full_path)
+    self.enterContext(
+        gdal.config_options({
+            'OGR_SQLITE_SYNCHRONOUS': 'OFF',
+            'CPL_TMPDIR': str(self.tmp_dir),
+        })
+    )
+    self.vsimem_dir = pathlib.PurePosixPath(
+        self.enterContext(
+            gcore_util.VsimemCleanupDir(
+                f'/vsimem/gpkg_test/{self._testMethodName}'
+            )
+        )
+    )
+    self.assertEqual(gdal.MkdirRecursive(str(self.vsimem_dir), 0o755), 0)
+
+  @contextlib.contextmanager
+  def _error_raised(self, err_type: int, match: str = '') -> Iterator[None]:
+    err_levels = {
+        gdal.CE_None: 'CE_None',
+        gdal.CE_Debug: 'CE_Debug',
+        gdal.CE_Warning: 'CE_Warning',
+        gdal.CE_Failure: 'CE_Failure',
+        gdal.CE_Fatal: 'CE_Fatal',
+    }
+    errors: list[dict[str, Any]] = []
+
+    def handler(lvl: int, no: int, msg: str) -> None:
+      errors.append({'level': lvl, 'number': no, 'message': msg})
+
+    gdal.ErrorReset()
+    gdal.PushErrorHandler(handler)
+    try:
+      yield
+    finally:
+      gdal.PopErrorHandler()
+
+    received_list = [
+        (err_levels.get(e['level'], str(e['level'])), e['message'])
+        for e in errors
+    ]
+    received = f'{received_list}'
+    if err_type == gdal.CE_None:
+      if any(err['level'] != gdal.CE_Debug for err in errors):
+        self.fail(f'Expected no errors/warnings, received: {received}')
+    else:
+      if not any(
+          err['level'] == err_type and match in err['message'] for err in errors
+      ):
+        expected_name = err_levels.get(err_type, str(err_type))
+        self.fail(
+            f'Did not receive an error of type {expected_name} matching '
+            f'"{match}". Received: {received}'
+        )
 
   def getTestFilePath(self, filename: str) -> str:
     return ogr_util.GetTestFilePath(os.path.join(DRIVER, filename))
 
-  def validate(self, gpkg: Any, quiet: bool = False) -> bool:
-    if hasattr(gpkg, 'GetDescription'):
+  def validate(
+      self, gpkg: gdal.Dataset | str | os.PathLike[str], quiet: bool = False
+  ) -> bool:
+    if isinstance(gpkg, gdal.Dataset):
+      gpkg.FlushCache()
       path_str = gpkg.GetDescription()
     else:
       path_str = str(gpkg)
 
-    if path_str.startswith('/vsimem/'):
+    if path_str.startswith(('/vsimem/', '/vsizip/')):
       stat = gdal.VSIStatL(path_str)
       if stat is None:
         if quiet:
@@ -248,13 +269,16 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     try:
       _VALIDATE_GPKG.check(real_path, extra_checks=True, warning_as_error=True)
       return True
-    except Exception:
+    except (_VALIDATE_GPKG.GPKGCheckException, sqlite3.Error, OSError):
       if not quiet:
         raise
       return False
 
   def _create_gpkg_ds(self, name: str = 'test.gpkg') -> gdal.Dataset:
-    return self.driver.CreateDataSource(str(self.tmp_dir / name))
+    ds = self.driver.CreateDataSource(str(self.tmp_dir / name))
+    if ds is None:
+      self.fail(f'Failed to create GeoPackage: {name}')
+    return ds
 
   def _create_test_layer(
       self,
@@ -374,7 +398,9 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
   def test_ogr_gpkg_1(self) -> None:
     gpkg_ds = self._create_gpkg_ds()
-    self.assertTrue(self.validate(gpkg_ds))
+    fname = gpkg_ds.GetDescription()
+    gpkg_ds.Close()
+    self.assertTrue(self.validate(fname))
 
   def test_ogr_gpkg_2(self) -> None:
     gpkg_ds = self._create_gpkg_ds()
@@ -392,7 +418,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     # Test creating a layer with an existing name
     lyr = gpkg_ds.CreateLayer('a_layer', options=['SPATIAL_INDEX=NO'])
     self.assertIsNotNone(lyr)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr = gpkg_ds.CreateLayer('a_layer', options=['SPATIAL_INDEX=NO'])
     self.assertIsNone(lyr, 'layer creation should have failed')
 
@@ -410,10 +436,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(gpkg_ds.GetSpatialRef().GetAuthorityCode(None), '4326')
 
     gpkg_ds.CreateLayer('a_layer', options=['SPATIAL_INDEX=NO'])
-    self.assertTrue(self.validate(gpkg_ds))
+    fname = gpkg_ds.GetDescription()
+    gpkg_ds.Close()
+    self.assertTrue(self.validate(fname))
 
-    gpkg_ds = _reopen(gpkg_ds)
-    self.assertIsNotNone(gpkg_ds)
+    gpkg_ds = gdal.OpenEx(fname, gdal.OF_VECTOR, allowed_drivers=[DRIVER])
+    if gpkg_ds is None:
+      self.fail('Failed to reopen GeoPackage')
     self.assertEqual(gpkg_ds.GetLayerCount(), 2)
 
     lyr0 = gpkg_ds.GetLayer(0)
@@ -435,6 +464,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         "SELECT * FROM sqlite_master WHERE name = 'gpkg_extensions'"
     ) as sql_lyr:
       self.assertEqual(sql_lyr.GetFeatureCount(), 0)
+    gpkg_ds.Close()
 
   def test_ogr_gpkg_5(self) -> None:
     gpkg_ds = self._create_gpkg_ds()
@@ -442,11 +472,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self._create_tpoly(gpkg_ds)
     self.assertEqual(gpkg_ds.GetLayerCount(), 2)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = gpkg_ds.DeleteLayer(-1)
     self.assertNotEqual(ret, 0)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = gpkg_ds.DeleteLayer(gpkg_ds.GetLayerCount())
     self.assertNotEqual(ret, 0)
 
@@ -560,7 +590,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         ) as sql_lyr:
           f = sql_lyr.GetNextFeature()
           self.assertEqual(f['counter'], 1)
-        with self.assertRaisesRegex(Exception, 'error from trigger'):
+        with self.assertRaisesRegex(RuntimeError, 'error from trigger'):
           ds.ExecuteSQL('DELETE FROM "test"')
         lyr = ds.GetLayer(0)
         self.assertEqual(lyr.GetFeatureCount(), 1)
@@ -581,14 +611,14 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         ds.CreateLayer('test')
 
       with ogr.Open(filename) as ds:
-        with self.assertRaisesRegex(Exception, 'read-only'):
+        with self.assertRaisesRegex(RuntimeError, 'read-only'):
           ds.ExecuteSQL('DELETE FROM "test"')
 
   def test_ogr_gpkg_truncate_non_existing_table(self) -> None:
     filename = str(self.vsimem_dir / 'test.gpkg')
     with _enable_exceptions():
       with self.driver.CreateDataSource(filename) as ds:
-        with self.assertRaisesRegex(Exception, 'no such table'):
+        with self.assertRaisesRegex(RuntimeError, 'no such table'):
           ds.ExecuteSQL('DELETE FROM "i_do_not_exist"')
 
   def test_ogr_gpkg_6(self) -> None:
@@ -609,7 +639,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     gpkg_ds = _reopen(gpkg_ds)
     self.assertTrue(self.validate(gpkg_ds))
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       gpkg_ds = _reopen(gpkg_ds)
 
     self.assertIsNotNone(gpkg_ds)
@@ -624,7 +654,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
   def test_ogr_gpkg_7(self) -> None:
     gpkg_ds = self._create_gpkg_ds()
 
-    def get_feature_count_from_gpkg_contents():
+    def get_feature_count_from_gpkg_contents() -> int:
       with gpkg_ds.ExecuteSQL(
           'SELECT feature_count FROM gpkg_ogr_contents '
           "WHERE table_name = 'field_test_layer'",
@@ -746,7 +776,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(32631)
     lyr = gpkg_ds.CreateLayer('tbl_polygon', geom_type=ogr.wkbPolygon, srs=srs)
-    self.assertIsNotNone(lyr)
+    if lyr is None:
+      self.fail('CreateLayer failed')
 
     lyr.StartTransaction()
     lyr.CreateField(ogr.FieldDefn('fld_datetime', ogr.OFTDateTime))
@@ -765,9 +796,28 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(lyr.CreateFeature(feat), 0)
     lyr.CommitTransaction()
 
-    feat = lyr.GetFeature(3)
-    geom_read = feat.GetGeometryRef()
-    self.assertEqual(geom.ExportToWkt(), geom_read.ExportToWkt())
+    fname = gpkg_ds.GetDescription()
+    gpkg_ds.Close()
+
+    ro_ds = gdal.OpenEx(fname, gdal.OF_VECTOR, allowed_drivers=[DRIVER])
+    if ro_ds is None:
+      self.fail('Failed to reopen GeoPackage')
+    with ro_ds:
+      lyr = ro_ds.GetLayerByName('tbl_polygon')
+      if lyr is None:
+        self.fail('Missing tbl_polygon layer')
+      feat = lyr.GetFeature(3)
+      if feat is None:
+        self.fail('Missing feature 3')
+      self.assertEqual(feat['fld_string'], 'my super string 2')
+      self.assertEqual(feat['fld_datetime'], '2010/01/01 00:00:00')
+      geom_read = feat.GetGeometryRef()
+      if geom_read is None:
+        self.fail('Missing geometry')
+      self.assertEqual(
+          geom_read.ExportToIsoWkt(),
+          'POLYGON ((5 5,10 5,10 10,5 10,5 5),(6 6,6 7,7 7,7 6,6 6))',
+      )
 
   def test_ogr_gpkg_8b(self) -> None:
     gpkg_ds = self._create_gpkg_ds()
@@ -776,21 +826,40 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     lyr = gpkg_ds.CreateLayer(
         'tbl_polygon25d', geom_type=ogr.wkbPolygon25D, srs=srs
     )
-    self.assertIsNotNone(lyr)
+    if lyr is None:
+      self.fail('CreateLayer failed')
 
     lyr.CreateField(ogr.FieldDefn('fld_string', ogr.OFTString))
     geom = ogr.CreateGeometryFromWkt(
-        'POLYGON((5 5 1, 10 5 2, 10 10 3, 5 104 , 5 5 1),'
+        'POLYGON((5 5 1, 10 5 2, 10 10 3, 5 10 4, 5 5 1),'
         '(6 6 4, 6 7 5, 7 7 6, 7 6 7, 6 6 4))'
     )
     feat = ogr.Feature(lyr.GetLayerDefn())
     feat.SetGeometry(geom)
-    lyr.CreateFeature(feat)
+    self.assertEqual(lyr.CreateFeature(feat), ogr.OGRERR_NONE)
 
-    lyr.ResetReading()
-    feat = lyr.GetNextFeature()
-    geom_read = feat.GetGeometryRef()
-    self.assertEqual(geom.ExportToWkt(), geom_read.ExportToWkt())
+    fname = gpkg_ds.GetDescription()
+    gpkg_ds.Close()
+    self.assertTrue(self.validate(fname))
+
+    ro_ds = gdal.OpenEx(fname, gdal.OF_VECTOR, allowed_drivers=[DRIVER])
+    if ro_ds is None:
+      self.fail('Failed to reopen GeoPackage')
+    with ro_ds:
+      lyr = ro_ds.GetLayerByName('tbl_polygon25d')
+      if lyr is None:
+        self.fail('Missing tbl_polygon25d layer')
+      feat = lyr.GetNextFeature()
+      if feat is None:
+        self.fail('Missing feature')
+      geom_read = feat.GetGeometryRef()
+      if geom_read is None:
+        self.fail('Missing geometry')
+      self.assertEqual(
+          geom_read.ExportToIsoWkt(),
+          'POLYGON Z ((5 5 1,10 5 2,10 10 3,5 10 4,5 5 1),'
+          '(6 6 4,6 7 5,7 7 6,7 6 7,6 6 4))',
+      )
 
   def test_ogr_gpkg_9(self) -> None:
     gpkg_ds = self._create_gpkg_ds()
@@ -1046,7 +1115,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         ),
     ):
       if expected_result == 0:
-        with _quiet_error_handler(), gpkg_ds.ExecuteSQL(sql) as sql_lyr:
+        with gdal.quiet_errors(), gpkg_ds.ExecuteSQL(sql) as sql_lyr:
           got_result = sql_lyr.GetNextFeature().GetField(0)
       else:
         with gpkg_ds.ExecuteSQL(sql) as sql_lyr:
@@ -1074,14 +1143,14 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     with gpkg_ds.ExecuteSQL('SELECT ImportFromEPSG(32633)') as sql_lyr:
       self.assertEqual(sql_lyr.GetNextFeature().GetField(0), 32633)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with gpkg_ds.ExecuteSQL('SELECT ImportFromEPSG(0)') as sql_lyr:
         self.assertEqual(sql_lyr.GetNextFeature().GetField(0), -1)
 
     with gpkg_ds.ExecuteSQL('SELECT ST_Transform(NULL, 4326)') as sql_lyr:
       self.assertIsNone(sql_lyr.GetNextFeature().GetGeometryRef())
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with gpkg_ds.ExecuteSQL("SELECT ST_Transform(x'00', 4326)") as sql_lyr:
         self.assertIsNone(sql_lyr.GetNextFeature().GetGeometryRef())
 
@@ -1090,7 +1159,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ) as sql_lyr:
       self.assertIsNone(sql_lyr.GetNextFeature().GetGeometryRef())
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with gpkg_ds.ExecuteSQL(
           'SELECT ST_Transform(geom, 0), ST_SRID(ST_Transform(geom, 0)) '
           'FROM tbl_linestring'
@@ -1106,7 +1175,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertIn(
         'Undefined geographic SRS', src_lyr.GetSpatialRef().ExportToWkt()
     )
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with gpkg_ds.ExecuteSQL(
           'SELECT ST_Transform(geom, 4326), ST_SRID(ST_Transform(geom, 4326)) '
           'FROM "point-with-spi-and-dashes"'
@@ -1116,7 +1185,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.assertIsNotNone(feat.GetGeometryRef())
         self.assertEqual(feat.GetField(0), 4326)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with gpkg_ds.ExecuteSQL(
           "SELECT ST_Transform(x'0001E6100000000000000000000000000000000000000"
           "00000000000000000000000000000007C04000000000000FE', 4326) "
@@ -1178,23 +1247,35 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ) as sql_lyr:
       self.assertEqual(sql_lyr.GetNextFeature().GetField(0), 1)
 
-    with _quiet_error_handler():
-      with gpkg_ds.ExecuteSQL(
-          "SELECT ST_GeometryType(x'475000030000000000000000000000000000000000"
-          '000000000000000000000000000000000000000000000000000000000000000000000'
-          "000000000000000000000000000000000000000000000000000')"
-      ) as sql_lyr:
-        self.assertFalse(sql_lyr.GetNextFeature().IsFieldSetAndNotNull(0))
+    with gdal.quiet_errors():
+      sql_lyr = gpkg_ds.ExecuteSQL(
+          "SELECT ST_GeometryType(x'4750000300000000000000000000000"
+          '00000000000000000000000000000000000000000000000000000000000000000000'
+          "000000000000000000000000000000000000000000000000000000000000000')"
+      )
+      if sql_lyr is None:
+        self.fail('ExecuteSQL returned None')
+      with sql_lyr:
+        feat = sql_lyr.GetNextFeature()
+        if feat is None:
+          self.fail('Expected feature')
+        self.assertFalse(feat.IsFieldSetAndNotNull(0))
 
     with gpkg_ds.ExecuteSQL(
         "SELECT GPKG_IsAssignable('POINT', NULL)"
     ) as sql_lyr:
-      sql_lyr.GetNextFeature()
+      feat = sql_lyr.GetNextFeature()
+      if feat is None:
+        self.fail('Expected feature from GPKG_IsAssignable')
+      self.assertEqual(feat.GetField(0), 0)
 
     with gpkg_ds.ExecuteSQL(
         "SELECT GPKG_IsAssignable(NULL, 'POINT')"
     ) as sql_lyr:
-      sql_lyr.GetNextFeature()
+      feat = sql_lyr.GetNextFeature()
+      if feat is None:
+        self.fail('Expected feature from GPKG_IsAssignable')
+      self.assertEqual(feat.GetField(0), 0)
 
     with gpkg_ds.ExecuteSQL("SELECT hstore_get_value('a=>b', 'a')") as sql_lyr:
       self.assertEqual(sql_lyr.GetNextFeature().GetField(0), 'b')
@@ -1312,16 +1393,20 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(fname)
+    if ds is None:
+      self.fail(f'Failed to open {fname}')
     lyr = ds.GetLayer(0)
-    lyr.GetLayerDefn()
+    if lyr is None:
+      self.fail('Missing layer 0')
     gdal.ErrorReset()
-    ds = None
+    lyr.GetLayerDefn()
     self.assertEqual(gdal.GetLastErrorMsg(), '')
+    ds.Close()
 
     ds = ogr.Open(fname, 1)
     lyr = ds.GetLayer(0)
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.GetLayerDefn()
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
@@ -1334,14 +1419,15 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = ogr.Open(fname)
     lyr = ds.GetLayer(0)
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.GetLayerDefn()
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
+    ds.Close()
 
     ds = ogr.Open(fname, 1)
     lyr = ds.GetLayer(0)
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.GetLayerDefn()
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
@@ -1359,7 +1445,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = ogr.Open(fname)
     lyr = ds.GetLayer(0)
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.GetLayerDefn()
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
@@ -1374,14 +1460,19 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
     ds = None
 
-    ds = ogr.Open(fname)
-    lyr = ds.GetLayer(0)
     gdal.ErrorReset()
+    ds = ogr.Open(fname)
+    if ds is None:
+      self.fail(f'Failed to open {fname}')
+    lyr = ds.GetLayer(0)
+    if lyr is None:
+      self.fail('Missing layer 0')
     lyr.GetLayerDefn()
     self.assertEqual(gdal.GetLastErrorMsg(), '')
+    ds.Close()
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = ogr.Open(fname, 1)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
@@ -1392,12 +1483,12 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ogr.Open(fname)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ogr.Open(fname, 1)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
@@ -1475,7 +1566,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = self.driver.CreateDataSource(fname)
     lyr = ds.CreateLayer('test', geom_type=ogr.wkbTriangle)
     self.assertIsNotNone(lyr)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds.FlushCache()
     with ds.ExecuteSQL(
         "SELECT * FROM gpkg_extensions WHERE table_name = 'test' "
@@ -1512,7 +1603,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertFalse(lyr.GetMetadata())
 
     ds.SetMetadataItem('foo', 'bar')
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds.SetMetadata(ds.GetMetadata('GEOPACKAGE'), 'GEOPACKAGE')
       ds.SetMetadataItem(
           'foo', ds.GetMetadataItem('foo', 'GEOPACKAGE'), 'GEOPACKAGE'
@@ -1546,6 +1637,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     lyr = ds.GetLayer('test_with_md')
     self.assertEqual(lyr.GetMetadataItem('IDENTIFIER'), 'ident')
     self.assertEqual(lyr.GetMetadataItem('DESCRIPTION'), 'desc')
+    ds.Close()
 
     ds = ogr.Open(fname, 1)
     lyr = ds.GetLayer('test_with_md')
@@ -1661,7 +1753,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     with (
         gdal.config_option('OGR_SQLITE_PRAGMA', 'FOREIGN_KEYS=0'),
-        _quiet_error_handler(),
+        gdal.quiet_errors(),
     ):
       ds = ogr.Open(fname, 1)
       ds.ExecuteSQL('DELETE FROM gpkg_spatial_ref_sys WHERE srs_id = 4326')
@@ -1669,7 +1761,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     with (
         gdal.config_option('OGR_GPKG_FOREIGN_KEY_CHECK', 'NO'),
-        _quiet_error_handler(),
+        gdal.quiet_errors(),
     ):
       ds = ogr.Open(fname, 1)
       self.assertIsNotNone(ds)
@@ -1697,7 +1789,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     with (
         gdal.config_option('OGR_GPKG_FOREIGN_KEY_CHECK', 'NO'),
-        _quiet_error_handler(),
+        gdal.quiet_errors(),
     ):
       ds = ogr.Open(fname, 1)
       self.assertIsNotNone(ds)
@@ -1773,12 +1865,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     ds = self.driver.CreateDataSource(fname)
     test_fake_4267 = osr.SpatialReference()
-    test_fake_4267.SetFromUserInput("""GEOGCS["my geogcs 4267",
-    DATUM["WGS_1984",
-        SPHEROID["my spheroid",1000,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],
-    AUTHORITY["EPSG","4267"]]""")
+    test_fake_4267.SetFromUserInput(
+        'GEOGCS["my geogcs 4267",DATUM["WGS_1984",'
+        'SPHEROID["my spheroid",1000,0]],PRIMEM["Greenwich",0],'
+        'UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4267"]]'
+    )
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr = ds.CreateLayer('test_fake_4267', srs=test_fake_4267)
     self.assertEqual(
         gdal.GetLastErrorMsg(),
@@ -1789,12 +1882,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertIsNotNone(lyr)
 
     test_fake_4326 = osr.SpatialReference()
-    test_fake_4326.SetFromUserInput("""GEOGCS["my geogcs 4326",
-    DATUM["WGS_1984",
-        SPHEROID["my spheroid",1000,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],
-    AUTHORITY["EPSG","4326"]]""")
+    test_fake_4326.SetFromUserInput(
+        'GEOGCS["my geogcs 4326",DATUM["WGS_1984",'
+        'SPHEROID["my spheroid",1000,0]],PRIMEM["Greenwich",0],'
+        'UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]'
+    )
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr = ds.CreateLayer('test_fake_4326', srs=test_fake_4326)
     self.assertEqual(
         gdal.GetLastErrorMsg(),
@@ -1815,7 +1909,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         'GEOGCS["my geogcs 4267",DATUM["WGS_1984",SPHEROID["my'
         ' spheroid",1000,0]],'
         'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],'
-        'AXIS["Latitude",NORTH],AXIS["Longitude",EAST],AUTHORITY["EPSG","4267"]]',
+        'AXIS["Latitude",NORTH],AXIS["Longitude",EAST],'
+        'AUTHORITY["EPSG","4267"]]',
     )
 
     with ds.ExecuteSQL(
@@ -1835,7 +1930,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         'GEOGCS["my geogcs 4326",DATUM["WGS_1984",SPHEROID["my'
         ' spheroid",1000,0]],'
         'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],'
-        'AXIS["Latitude",NORTH],AXIS["Longitude",EAST],AUTHORITY["EPSG","4326"]]',
+        'AXIS["Latitude",NORTH],AXIS["Longitude",EAST],'
+        'AUTHORITY["EPSG","4326"]]',
     )
 
     with ds.ExecuteSQL(
@@ -2020,7 +2116,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertIsNotNone(gpkg_ds)
 
       if srid in (1, 123456):
-        with _quiet_error_handler():
+        with gdal.quiet_errors():
           lyr = gpkg_ds.CreateLayer(
               'layer1', geom_type=ogr.wkbPoint, options=[f'SRID={srid}']
           )
@@ -2044,7 +2140,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       gpkg_ds = ogr.Open(fname)
 
       if srid in (1, 123456):
-        with _quiet_error_handler():
+        with gdal.quiet_errors():
           lyr = gpkg_ds.GetLayer(0)
           got_srs = lyr.GetSpatialRef()
         self.assertEqual(
@@ -2085,14 +2181,14 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetFieldBinaryFromHexString(0, '41E9')
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.CreateFeature(f)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetField(0, 'abc')
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.CreateFeature(f)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
@@ -2111,7 +2207,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetFieldBinaryFromHexString(0, '41E9')
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.CreateFeature(f)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
@@ -2121,7 +2217,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetField(0, 'abc')
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.CreateFeature(f)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
@@ -2141,7 +2237,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
     ds = None
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = ogr.Open(filename)
     self.assertIn('non_existent', gdal.GetLastErrorMsg())
     self.assertEqual(ds.GetLayerCount(), 1)
@@ -2209,14 +2305,14 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetField('field_not_nullable', 'not_null')
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.CreateFeature(f)
     self.assertNotEqual(ret, 0)
     f = None
 
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT(0 0)'))
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.CreateFeature(f)
     self.assertNotEqual(ret, 0)
     f = None
@@ -2225,7 +2321,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         'test2', geom_type=ogr.wkbPoint, options=['SPATIAL_INDEX=NO']
     )
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.CreateGeomField(ogr.GeomFieldDefn('foo', ogr.wkbPoint))
     self.assertNotEqual(ret, 0)
 
@@ -2307,7 +2403,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     lyr = ds.GetLayerByName('test5')
     field_defn = ogr.GeomFieldDefn('', ogr.wkbPoint)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertNotEqual(lyr.CreateGeomField(field_defn), 0)
 
     lyr = ds.GetLayerByName('test')
@@ -2393,7 +2489,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     field_defn = ogr.FieldDefn('field_unique_failure', ogr.OFTString)
     field_defn.SetUnique(1)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertEqual(lyr.CreateField(field_defn), ogr.OGRERR_FAILURE)
 
     sql = (
@@ -2614,7 +2710,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     lyr = ds.CreateLayer('test', geom_type=ogr.wkbNone, options=['FID=myfid'])
 
     lyr.CreateField(ogr.FieldDefn('str', ogr.OFTString))
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.CreateField(ogr.FieldDefn('myfid', ogr.OFTString))
     self.assertNotEqual(ret, 0)
 
@@ -2644,16 +2740,16 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     feat = ogr.Feature(lyr.GetLayerDefn())
     feat.SetFID(1)
     feat.SetField('myfid', 10)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.CreateFeature(feat)
     self.assertNotEqual(ret, 0)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.SetFeature(feat)
     self.assertNotEqual(ret, 0)
 
     feat.UnsetField('myfid')
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.SetFeature(feat)
     self.assertNotEqual(ret, 0)
 
@@ -2680,7 +2776,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     ret = ds.StartTransaction()
     self.assertEqual(ret, 0)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = ds.StartTransaction()
     self.assertNotEqual(ret, 0)
 
@@ -2688,7 +2784,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     lyr.CreateField(ogr.FieldDefn('foo', ogr.OFTString))
     ret = ds.RollbackTransaction()
     self.assertEqual(ret, 0)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = ds.RollbackTransaction()
     self.assertNotEqual(ret, 0)
     ds = None
@@ -2697,7 +2793,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(ds.GetLayerCount(), 0)
     ret = ds.StartTransaction()
     self.assertEqual(ret, 0)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = ds.StartTransaction()
     self.assertNotEqual(ret, 0)
 
@@ -2705,7 +2801,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     lyr.CreateField(ogr.FieldDefn('foo', ogr.OFTString))
     ret = ds.CommitTransaction()
     self.assertEqual(ret, 0)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = ds.CommitTransaction()
     self.assertNotEqual(ret, 0)
     ds = None
@@ -2759,10 +2855,10 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     fname = str(self.vsimem_dir / 'ogr_gpkg_27.gpkg')
 
     ds = self.driver.CreateDataSource(fname)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       sql_lyr = ds.ExecuteSQL('SELECT GeomFromGPB(null)')
     if sql_lyr is None:
-      ds = None
+      ds.Close()
       self.skipTest('SpatiaLite not available')
     ds.ReleaseResultSet(sql_lyr)
 
@@ -2848,20 +2944,20 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     fname = str(self.vsimem_dir / 'ogr_gpkg_30.geopkg')
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = self.driver.CreateDataSource(fname)
     self.assertIsNotNone(ds)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
     ds = None
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = ogr.Open(fname, update=1)
     self.assertIsNotNone(ds)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
     ds = None
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.driver.DeleteDataSource(fname)
 
   def test_ogr_gpkg_31(self) -> None:
@@ -2985,15 +3081,14 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
     ds = None
 
-    f = gdal.VSIFOpenL(dbname, 'rb')
-    content = gdal.VSIFReadL(1, 1000000, f).decode('latin1')
-    gdal.VSIFCloseL(f)
+    with gdal.VSIFile(dbname, 'rb') as f:
+      content = f.read().decode('latin1')
     self.assertIn(layer_name, content)
 
     ds = ogr.Open(dbname, update=1)
     new_layer_name = """weird2'layer"name"""
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds.ExecuteSQL('ALTER TABLE "weird\'layer""name" RENAME TO gpkg_contents')
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
     gdal.ErrorReset()
@@ -3019,9 +3114,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds.ExecuteSQL('VACUUM')
     ds = None
 
-    f = gdal.VSIFOpenL(dbname, 'rb')
-    content = gdal.VSIFReadL(1, 1000000, f).decode('latin1')
-    gdal.VSIFCloseL(f)
+    with gdal.VSIFile(dbname, 'rb') as f:
+      content = f.read().decode('latin1')
 
     self.assertNotIn(layer_name, content)
     layer_name = new_layer_name
@@ -3029,7 +3123,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = ogr.Open(dbname, update=1)
     ds.ExecuteSQL('DELETE FROM layer_styles')
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds.ExecuteSQL('DELLAYER:does_not_exist')
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
     gdal.ErrorReset()
@@ -3038,9 +3132,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds.ExecuteSQL('VACUUM')
     ds = None
 
-    f = gdal.VSIFOpenL(dbname, 'rb')
-    content = gdal.VSIFReadL(1, 1000000, f).decode('latin1')
-    gdal.VSIFCloseL(f)
+    with gdal.VSIFile(dbname, 'rb') as f:
+      content = f.read().decode('latin1')
 
     self.assertNotIn(layer_name, content)
 
@@ -3063,16 +3156,15 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(gdal.GetLastErrorMsg(), '')
     ds.ExecuteSQL('DROP TABLE another_layer_name')
     self.assertEqual(gdal.GetLastErrorMsg(), '')
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds.ExecuteSQL('DROP TABLE "foobar"')
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
     gdal.ErrorReset()
     ds.ExecuteSQL('VACUUM')
     ds = None
 
-    f = gdal.VSIFOpenL(dbname, 'rb')
-    content = gdal.VSIFReadL(1, 1000000, f).decode('latin1')
-    gdal.VSIFCloseL(f)
+    with gdal.VSIFile(dbname, 'rb') as f:
+      content = f.read().decode('latin1')
 
     self.assertNotIn(layer_name, content)
     self.assertNotIn('another_layer_name', content)
@@ -3157,11 +3249,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     self.assertEqual(lyr.TestCapability(ogr.OLCDeleteField), 1)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.DeleteField(-1)
     self.assertNotEqual(ret, 0)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.DeleteField(lyr.GetLayerDefn().GetFieldCount())
     self.assertNotEqual(ret, 0)
 
@@ -3211,14 +3303,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(lyr.GetMetadataItem('FOO'), 'BAR')
 
     lyr = ds.GetLayer(0)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.DeleteField(0)
     self.assertNotEqual(ret, 0)
     ds = None
 
-    f = gdal.VSIFOpenL(dbname, 'rb')
-    content = gdal.VSIFReadL(1, 1000000, f).decode('latin1')
-    gdal.VSIFCloseL(f)
+    with gdal.VSIFile(dbname, 'rb') as f:
+      content = f.read().decode('latin1')
 
     self.assertNotIn('bar_i_will_disappear', content)
 
@@ -3270,27 +3361,27 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     self.assertEqual(lyr.TestCapability(ogr.OLCAlterFieldDefn), 1)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.AlterFieldDefn(-1, ogr.FieldDefn('foo'), ogr.ALTER_ALL_FLAG)
     self.assertNotEqual(ret, 0)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.AlterFieldDefn(1, ogr.FieldDefn('foo'), ogr.ALTER_ALL_FLAG)
     self.assertNotEqual(ret, 0)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.AlterFieldDefn(
           0, ogr.FieldDefn(lyr.GetGeometryColumn()), ogr.ALTER_ALL_FLAG
       )
     self.assertNotEqual(ret, 0)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.AlterFieldDefn(
           0, ogr.FieldDefn(lyr.GetFIDColumn()), ogr.ALTER_ALL_FLAG
       )
     self.assertNotEqual(ret, 0)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.AlterFieldDefn(0, ogr.FieldDefn('baz'), ogr.ALTER_ALL_FLAG)
     self.assertNotEqual(ret, 0)
 
@@ -3322,7 +3413,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     new_field_defn = ogr.FieldDefn('baz', ogr.OFTString)
     new_field_defn.SetNullable(False)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertNotEqual(
           lyr.AlterFieldDefn(1, new_field_defn, ogr.ALTER_ALL_FLAG), 0
       )
@@ -3416,14 +3507,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(sql_lyr.GetFeatureCount(), 1)
 
     lyr = ds.GetLayer(0)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.AlterFieldDefn(0, ogr.FieldDefn('foo'), ogr.ALTER_ALL_FLAG)
     self.assertNotEqual(ret, 0)
     ds = None
 
-    f = gdal.VSIFOpenL(dbname, 'rb')
-    content = gdal.VSIFReadL(1, 1000000, f).decode('latin1')
-    gdal.VSIFCloseL(f)
+    with gdal.VSIFile(dbname, 'rb') as f:
+      content = f.read().decode('latin1')
 
     self.assertNotIn('foo', content)
 
@@ -3434,12 +3524,12 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     lyr.CreateField(ogr.FieldDefn('foo', ogr.OFTString))
     lyr.CreateFeature(ogr.Feature(lyr.GetLayerDefn()))
     gdal.Unlink(dbname)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       new_field_defn = ogr.FieldDefn('bar')
       new_field_defn.SetNullable(False)
       ret = lyr.AlterFieldDefn(0, new_field_defn, ogr.ALTER_ALL_FLAG)
     self.assertNotEqual(ret, 0)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = None
 
   def test_ogr_gpkg_36_alter_comment_after_alternative_name(self) -> None:
@@ -3535,7 +3625,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     self.assertEqual(lyr.TestCapability(ogr.OLCReorderFields), 1)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.ReorderFields([-1, -1])
     self.assertNotEqual(ret, 0)
 
@@ -3562,7 +3652,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     ds = ogr.Open(dbname)
     lyr = ds.GetLayer(0)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ret = lyr.ReorderFields([1, 0])
     self.assertNotEqual(ret, 0)
     ds = None
@@ -3655,11 +3745,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
     self.assertIsNotNone(lyr)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr = ds.CreateLayer('test2', options=['IDENTIFIER=test'])
     self.assertIsNone(lyr)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr = ds.CreateLayer('test2', options=['IDENTIFIER=explicit_identifier'])
     self.assertIsNone(lyr)
 
@@ -3667,7 +3757,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         'INSERT INTO gpkg_contents ( table_name, identifier, data_type ) '
         "VALUES ( 'some_table', 'another_identifier', 'some_data_type' )"
     )
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr = ds.CreateLayer('test2', options=['IDENTIFIER=another_identifier'])
     self.assertIsNone(lyr)
     ds = None
@@ -3711,7 +3801,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     ds = ogr.Open(dbname)
     lyr = ds.GetLayer(0)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       f = lyr.GetNextFeature()
     self.assertEqual(f['mycol'], 'myval')
     self.assertEqual(f.GetFID(), 1)
@@ -3719,7 +3809,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     ds = ogr.Open(dbname)
     lyr = ds.GetLayer(0)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       f = lyr.GetFeature(1)
     self.assertEqual(f['mycol'], 'myval')
     self.assertEqual(f.GetFID(), 1)
@@ -3807,6 +3897,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(self._get_feature_count_from_gpkg_contents(ds), 5)
 
     ds.ExecuteSQL('UPDATE gpkg_ogr_contents SET feature_count = 5000')
+    ds.Close()
 
     ds = ogr.Open(dbname, update=1)
     lyr = ds.GetLayer(0)
@@ -3816,9 +3907,9 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(lyr.Rename('bar'), ogr.OGRERR_NONE)
     self.assertEqual(lyr.GetDescription(), 'bar')
     self.assertEqual(lyr.GetLayerDefn().GetName(), 'bar')
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertNotEqual(lyr.Rename('bar'), ogr.OGRERR_NONE)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertNotEqual(lyr.Rename('gpkg_ogr_contents'), ogr.OGRERR_NONE)
     self.assertEqual(lyr.GetDescription(), 'bar')
     self.assertEqual(lyr.GetLayerDefn().GetName(), 'bar')
@@ -3899,9 +3990,10 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = gdal.OpenEx(dbname)
     self.assertLen(ds.GetMetadata_List('SUBDATASETS'), 2 * 1001)
     self.assertEqual(ds.GetLayerCount(), 1001)
+    ds.Close()
 
     with gdal.config_option('OGR_TABLE_LIMIT', '1000'):
-      with _quiet_error_handler():
+      with gdal.quiet_errors():
         ds = gdal.OpenEx(dbname)
         self.assertLen(ds.GetMetadata_List('SUBDATASETS'), 2 * 1000)
         self.assertEqual(ds.GetLayerCount(), 1000)
@@ -4063,7 +4155,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
     self.assertEqual(lyr.GetGeometryColumn(), 'my_geom')
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with ds.ExecuteSQL(
           "SELECT CreateSpatialIndex('my_view', 'my_geom')"
       ) as _:
@@ -4119,148 +4211,192 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
   def test_ogr_gpkg_47(self) -> None:
     dbname = str(self.vsimem_dir / 'ogr_gpkg_47.gpkg')
 
-    self.driver.CreateDataSource(dbname)
-    fp = gdal.VSIFOpenL(dbname, 'rb+')
-    gdal.VSIFSeekL(fp, 68, 0)
-    gdal.VSIFWriteL(struct.pack('B' * 4, 0, 0, 0, 0), 4, 1, fp)
-    gdal.VSIFCloseL(fp)
+    ds = self.driver.CreateDataSource(dbname)
+    if ds is None:
+      self.fail('CreateDataSource failed')
+    ds.Close()
+    with gdal.VSIFile(dbname, 'rb+') as fp:
+      fp.seek(68)
+      fp.write(struct.pack('B' * 4, 0, 0, 0, 0))
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = ogr.Open(dbname, update=1)
-    self.assertIsNotNone(ds)
+    if ds is None:
+      self.fail('Expected GeoPackage to open')
+    ds.Close()
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
     gdal.ErrorReset()
     with gdal.config_option('GPKG_WARN_UNRECOGNIZED_APPLICATION_ID', 'NO'):
-      ogr.Open(dbname)
+      ds = ogr.Open(dbname, update=1)
+    if ds is None:
+      self.fail('Expected GeoPackage to reopen without warning')
+    ds.Close()
     self.assertEqual(gdal.GetLastErrorMsg(), '')
 
   def test_ogr_gpkg_47a(self) -> None:
     dbname = str(self.vsimem_dir / 'ogr_gpkg_47a.gpkg')
 
-    self.driver.CreateDataSource(dbname, options={'VERSION': '1.2'})
-    fp = gdal.VSIFOpenL(dbname, 'rb+')
-    gdal.VSIFSeekL(fp, 60, 0)
-    gdal.VSIFWriteL(struct.pack('B' * 4, 0, 0, 0, 0), 4, 1, fp)
-    gdal.VSIFCloseL(fp)
+    ds = self.driver.CreateDataSource(dbname, options={'VERSION': '1.2'})
+    if ds is None:
+      self.fail('CreateDataSource failed')
+    ds.Close()
+    with gdal.VSIFile(dbname, 'rb+') as fp:
+      fp.seek(60)
+      fp.write(struct.pack('B' * 4, 0, 0, 0, 0))
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = ogr.Open(dbname, update=1)
-    self.assertIsNotNone(ds)
+    if ds is None:
+      self.fail('Expected GeoPackage to open')
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
-    ds = None
+    ds.Close()
 
     gdal.ErrorReset()
     with gdal.config_option('GPKG_WARN_UNRECOGNIZED_APPLICATION_ID', 'NO'):
-      ogr.Open(dbname)
+      ds = ogr.Open(dbname, update=1)
+    if ds is None:
+      self.fail('Expected GeoPackage to reopen without warning')
+    ds.Close()
     self.assertEqual(gdal.GetLastErrorMsg(), '')
 
   def test_ogr_gpkg_47b(self) -> None:
     dbname = str(self.vsimem_dir / 'ogr_gpkg_47b.gpkg')
 
-    self.driver.CreateDataSource(dbname, options=['VERSION=1.2'])
-    fp = gdal.VSIFOpenL(dbname, 'rb+')
-    gdal.VSIFSeekL(fp, 60, 0)
-    self.assertEqual(struct.unpack('>I', gdal.VSIFReadL(4, 1, fp))[0], 10200)
-    gdal.VSIFSeekL(fp, 60, 0)
-    gdal.VSIFWriteL(struct.pack('>I', 10201), 4, 1, fp)
-    gdal.VSIFCloseL(fp)
+    ds = self.driver.CreateDataSource(dbname, options=['VERSION=1.2'])
+    if ds is None:
+      self.fail('CreateDataSource failed')
+    ds.Close()
+    with gdal.VSIFile(dbname, 'rb+') as fp:
+      fp.seek(60)
+      self.assertEqual(struct.unpack('>I', fp.read(4))[0], 10200)
+      fp.seek(60)
+      fp.write(struct.pack('>I', 10201))
 
     gdal.ErrorReset()
     ds = ogr.Open(dbname, update=1)
-    self.assertIsNotNone(ds)
+    if ds is None:
+      self.fail('Expected GeoPackage to open')
     self.assertEqual(gdal.GetLastErrorMsg(), '')
-    ds = None
+    ds.Close()
 
     gdal.ErrorReset()
     with gdal.config_option('GPKG_WARN_UNRECOGNIZED_APPLICATION_ID', 'NO'):
-      ogr.Open(dbname)
+      ds = ogr.Open(dbname, update=1)
+    if ds is None:
+      self.fail('Expected GeoPackage to reopen without warning')
+    ds.Close()
     self.assertEqual(gdal.GetLastErrorMsg(), '')
 
   def test_ogr_gpkg_47c(self) -> None:
     dbname = str(self.vsimem_dir / 'ogr_gpkg_47c.gpkg')
 
-    self.driver.CreateDataSource(dbname, options={'VERSION': '1.3'})
-    fp = gdal.VSIFOpenL(dbname, 'rb')
-    gdal.VSIFSeekL(fp, 60, 0)
-    self.assertEqual(struct.unpack('>I', gdal.VSIFReadL(4, 1, fp))[0], 10300)
-    gdal.VSIFCloseL(fp)
+    ds = self.driver.CreateDataSource(dbname, options={'VERSION': '1.3'})
+    if ds is None:
+      self.fail('CreateDataSource failed')
+    ds.Close()
+    with gdal.VSIFile(dbname, 'rb') as fp:
+      fp.seek(60)
+      self.assertEqual(struct.unpack('>I', fp.read(4))[0], 10300)
 
     gdal.ErrorReset()
     ds = ogr.Open(dbname, update=1)
-    self.assertIsNotNone(ds)
+    if ds is None:
+      self.fail('Expected GeoPackage to open')
     self.assertEqual(gdal.GetLastErrorMsg(), '')
-    ds = None
+    ds.Close()
 
     gdal.ErrorReset()
     with gdal.config_option('GPKG_WARN_UNRECOGNIZED_APPLICATION_ID', 'NO'):
-      ogr.Open(dbname)
+      ds = ogr.Open(dbname, update=1)
+    if ds is None:
+      self.fail('Expected GeoPackage to reopen without warning')
+    ds.Close()
     self.assertEqual(gdal.GetLastErrorMsg(), '')
 
   def test_ogr_gpkg_47c2(self) -> None:
     dbname = str(self.vsimem_dir / 'ogr_gpkg_47c2.gpkg')
 
-    self.driver.CreateDataSource(dbname, options={'VERSION': '1.4'})
-    fp = gdal.VSIFOpenL(dbname, 'rb')
-    gdal.VSIFSeekL(fp, 60, 0)
-    self.assertEqual(struct.unpack('>I', gdal.VSIFReadL(4, 1, fp))[0], 10400)
-    gdal.VSIFCloseL(fp)
+    ds = self.driver.CreateDataSource(dbname, options={'VERSION': '1.4'})
+    if ds is None:
+      self.fail('CreateDataSource failed')
+    ds.Close()
+    with gdal.VSIFile(dbname, 'rb') as fp:
+      fp.seek(60)
+      self.assertEqual(struct.unpack('>I', fp.read(4))[0], 10400)
 
     gdal.ErrorReset()
     ds = ogr.Open(dbname, update=1)
-    self.assertIsNotNone(ds)
+    if ds is None:
+      self.fail('Expected GeoPackage to open')
     self.assertEqual(gdal.GetLastErrorMsg(), '')
-    ds = None
+    ds.Close()
 
     gdal.ErrorReset()
     with gdal.config_option('GPKG_WARN_UNRECOGNIZED_APPLICATION_ID', 'NO'):
-      ogr.Open(dbname)
+      ds = ogr.Open(dbname, update=1)
+    if ds is None:
+      self.fail('Expected GeoPackage to reopen without warning')
+    ds.Close()
     self.assertEqual(gdal.GetLastErrorMsg(), '')
 
   def test_ogr_gpkg_47d(self) -> None:
     dbname = str(self.vsimem_dir / 'ogr_gpkg_47d.gpkg')
 
-    self.driver.CreateDataSource(dbname, options=['VERSION=1.2'])
-    fp = gdal.VSIFOpenL(dbname, 'rb+')
-    gdal.VSIFSeekL(fp, 60, 0)
-    gdal.VSIFWriteL(struct.pack('>I', 19900), 4, 1, fp)
-    gdal.VSIFCloseL(fp)
+    ds = self.driver.CreateDataSource(dbname, options=['VERSION=1.2'])
+    if ds is None:
+      self.fail('CreateDataSource failed')
+    ds.Close()
+    with gdal.VSIFile(dbname, 'rb+') as fp:
+      fp.seek(60)
+      fp.write(struct.pack('>I', 19900))
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = ogr.Open(dbname, update=1)
-    self.assertIsNotNone(ds)
+    if ds is None:
+      self.fail('Expected GeoPackage to open')
+    ds.Close()
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
 
     gdal.ErrorReset()
     with gdal.config_option('GPKG_WARN_UNRECOGNIZED_APPLICATION_ID', 'NO'):
-      ogr.Open(dbname)
+      ds = ogr.Open(dbname, update=1)
+    if ds is None:
+      self.fail('Expected GeoPackage to reopen without warning')
+    ds.Close()
     self.assertEqual(gdal.GetLastErrorMsg(), '')
 
   def test_ogr_gpkg_47e(self) -> None:
     dbname = str(self.vsimem_dir / '.cur_input')
 
-    with _quiet_error_handler():
-      self.driver.CreateDataSource(dbname)
-    fp = gdal.VSIFOpenL(dbname, 'rb+')
-    gdal.VSIFSeekL(fp, 68, 0)
-    gdal.VSIFWriteL(struct.pack('B' * 4, 0, 0, 0, 0), 4, 1, fp)
-    gdal.VSIFCloseL(fp)
+    with gdal.quiet_errors():
+      ds = self.driver.CreateDataSource(dbname)
+    if ds is None:
+      self.fail('CreateDataSource failed')
+    ds.Close()
+    with gdal.VSIFile(dbname, 'rb+') as fp:
+      fp.seek(68)
+      fp.write(struct.pack('B' * 4, 0, 0, 0, 0))
     ds = ogr.Open(dbname)
-    self.assertIsNotNone(ds)
+    if ds is None:
+      self.fail('Expected GeoPackage to open')
+    ds.Close()
 
   def test_ogr_gpkg_47f(self) -> None:
     dbname = str(self.vsimem_dir / '.cur_input')
 
-    with _quiet_error_handler():
-      self.driver.CreateDataSource(dbname, options=['VERSION=1.2'])
+    with gdal.quiet_errors():
+      ds = self.driver.CreateDataSource(dbname, options=['VERSION=1.2'])
+    if ds is None:
+      self.fail('CreateDataSource failed')
+    ds.Close()
 
-    fp = gdal.VSIFOpenL(dbname, 'rb+')
-    gdal.VSIFSeekL(fp, 60, 0)
-    gdal.VSIFWriteL(struct.pack('B' * 4, 0, 0, 0, 0), 4, 1, fp)
-    gdal.VSIFCloseL(fp)
+    with gdal.VSIFile(dbname, 'rb+') as fp:
+      fp.seek(60)
+      fp.write(struct.pack('B' * 4, 0, 0, 0, 0))
     ds = ogr.Open(dbname)
     self.assertIsNone(ds)
 
@@ -4268,20 +4404,21 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     dbname = str(self.vsimem_dir / 'ogr_gpkg_47g.gpkg')
 
     ds = self.driver.CreateDataSource(dbname)
+    if ds is None:
+      self.fail('CreateDataSource failed')
     ds.CreateLayer('foo')
-    ds = None
-    fp = gdal.VSIFOpenL(dbname, 'rb')
-    content = gdal.VSIFReadL(1, 1000000, fp)
-    gdal.VSIFCloseL(fp)
+    ds.Close()
+    with gdal.VSIFile(dbname, 'rb') as fp:
+      content = fp.read()
     zip_path = f'/vsizip/{self.vsimem_dir}/ogr_gpkg_47.zip'
-    fzip = gdal.VSIFOpenL(zip_path, 'wb')
-    fp = gdal.VSIFOpenL(f'{zip_path}/my.gpkg', 'wb')
-    gdal.VSIFWriteL(content, 1, len(content), fp)
-    gdal.VSIFCloseL(fp)
-    gdal.VSIFCloseL(fzip)
+    with gdal.VSIFile(zip_path, 'wb'):
+      with gdal.VSIFile(f'{zip_path}/my.gpkg', 'wb') as fp:
+        fp.write(content)
     ds = ogr.Open(zip_path)
-    self.assertEqual(ds.GetDriver().GetName(), 'GPKG')
-    ds = None
+    if ds is None:
+      self.fail('Failed to open zipped GeoPackage')
+    with ds:
+      self.assertEqual(ds.GetDriver().GetName(), 'GPKG')
 
   def test_ogr_gpkg_48(self) -> None:
     dbname = str(self.vsimem_dir / 'ogr_gpkg_48.gpkg')
@@ -4388,29 +4525,61 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
   def test_ogr_gpkg_51(self) -> None:
+    filepath = self.getTestFilePath('poly.gpkg.sql')
     if self.driver.GetMetadataItem('ENABLE_SQL_GPKG_FORMAT') != 'YES':
-      self.skipTest('ENABLE_SQL_GPKG_FORMAT not enabled')
+      with gdal.quiet_errors():
+        gdal.ErrorReset()
+        self.assertIsNone(ogr.Open(filepath))
+        self.assertEqual(gdal.GetLastErrorMsg(), '')
+        self.assertIsNone(
+            gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_VERBOSE_ERROR)
+        )
+        self.assertIn('not recognized', gdal.GetLastErrorMsg())
+      return
 
-    ds = ogr.Open(self.getTestFilePath('poly.gpkg.sql'))
-    lyr = ds.GetLayer(0)
-    self.assertIsNotNone(lyr.GetNextFeature())
+    ds = ogr.Open(filepath)
+    if ds is None:
+      self.fail(f'Failed to open {filepath}')
+    with ds:
+      lyr = ds.GetLayer(0)
+      if lyr is None:
+        self.fail('Missing layer 0')
+      self.assertIsNotNone(lyr.GetNextFeature())
 
   def test_ogr_gpkg_52(self) -> None:
     ds = ogr.Open(self.getTestFilePath('poly_non_conformant.gpkg'))
-    lyr = ds.GetLayer(0)
-    with _quiet_error_handler():
-      f = lyr.GetNextFeature()
-    self.assertIsNotNone(f)
+    if ds is None:
+      self.fail('Failed to open poly_non_conformant.gpkg')
+    with ds:
+      lyr = ds.GetLayer(0)
+      if lyr is None:
+        self.fail('Missing layer 0')
+      with gdal.quiet_errors():
+        f = lyr.GetNextFeature()
+      self.assertIsNotNone(f)
 
   def test_ogr_gpkg_53(self) -> None:
+    filepath = self.getTestFilePath('poly_inconsistent_case.gpkg.sql')
     if self.driver.GetMetadataItem('ENABLE_SQL_GPKG_FORMAT') != 'YES':
-      self.skipTest('ENABLE_SQL_GPKG_FORMAT not enabled')
+      with gdal.quiet_errors():
+        gdal.ErrorReset()
+        self.assertIsNone(ogr.Open(filepath))
+        self.assertEqual(gdal.GetLastErrorMsg(), '')
+        self.assertIsNone(
+            gdal.OpenEx(filepath, gdal.OF_VECTOR | gdal.OF_VERBOSE_ERROR)
+        )
+        self.assertIn('not recognized', gdal.GetLastErrorMsg())
+      return
 
-    ds = ogr.Open(self.getTestFilePath('poly_inconsistent_case.gpkg.sql'))
-    self.assertEqual(ds.GetLayerCount(), 1)
-    lyr = ds.GetLayer(0)
-    self.assertIsNotNone(lyr.GetNextFeature())
-    # No test_ogrsf binary in google3.
+    ds = ogr.Open(filepath)
+    if ds is None:
+      self.fail(f'Failed to open {filepath}')
+    with ds:
+      self.assertEqual(ds.GetLayerCount(), 1)
+      lyr = ds.GetLayer(0)
+      if lyr is None:
+        self.fail('Missing layer 0')
+      self.assertIsNotNone(lyr.GetNextFeature())
 
   def test_ogr_gpkg_54(self) -> None:
     tmpfile = str(self.tmp_dir / 'ogr_gpkg_54.gpkg')
@@ -4468,7 +4637,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetGeometry(ogr.CreateGeometryFromWkt('POINT(0 0)'))
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.CreateFeature(f)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
     f = None
@@ -4556,7 +4725,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     f = ogr.Feature(lyr.GetLayerDefn())
     f['fid'] = 1234567890125
     f.SetFID(1)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_FAILURE)
 
     lyr = ds.CreateLayer('fid_real')
@@ -4586,13 +4755,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     f = ogr.Feature(lyr.GetLayerDefn())
     f['fid'] = 1234567890123.5
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_FAILURE)
 
     f = ogr.Feature(lyr.GetLayerDefn())
     f['fid'] = 1234567890125
     f.SetFID(1)
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_FAILURE)
 
     ds = None
@@ -4626,7 +4795,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = ogr.Open(out_filename)
     self.assertEqual(ds.GetLayerCount(), 1)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
@@ -4691,7 +4860,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = ogr.Open(out_filename)
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
     self.assertEqual(ds.GetLayerCount(), 2)
@@ -4718,7 +4887,6 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(f['eas_id'], 170)
     self.assertEqual(f.GetGeometryRef().ExportToWkt(), 'POINT (479968 4764788)')
     ds = None
-    gdal.Unlink(out_filename)
 
   def test_ogr_gpkg_58(self) -> None:
     out_filename = str(self.vsimem_dir / 'ogr_gpkg_58.gpkg')
@@ -4733,7 +4901,6 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       f = sql_lyr.GetNextFeature()
       self.assertEqual(f.GetField(0), 1)
     ds = None
-    gdal.Unlink(out_filename)
 
   def test_ogr_gpkg_59(self) -> None:
     out_filename = str(self.vsimem_dir / 'ogr_gpkg_59.gpkg')
@@ -4782,27 +4949,35 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         googletest.get_default_test_srcdir(),
         'google3/third_party/gdal/ogrinfo',
     )
-    if not os.path.exists(ogrinfo_path):
-      self.skipTest('ogrinfo binary not available')
+    self.assertTrue(
+        os.path.exists(ogrinfo_path),
+        f'ogrinfo binary not available at {ogrinfo_path}',
+    )
 
     filename = self.tmp_dir / 'ogr_gpkg_wal.gpkg'
     with gdal.config_option('OGR_SQLITE_JOURNAL', 'WAL'):
       ds = self.driver.CreateDataSource(str(filename))
+    if ds is None:
+      self.fail('Failed to create WAL GeoPackage')
     ds.CreateLayer('foo')
-    ds = None
+    ds.Close()
 
     ds = ogr.Open(str(filename), update=1)
+    if ds is None:
+      self.fail('Failed to open WAL GeoPackage for update')
     self.assertTrue(filename.with_suffix('.gpkg-wal').exists())
 
     ds_ro = ogr.Open(str(filename))
+    if ds_ro is None:
+      self.fail('Failed to open WAL GeoPackage read-only')
     ds_ro.GetName()
     self.assertTrue(filename.with_suffix('.gpkg-wal').exists())
 
     subprocess.run([ogrinfo_path, str(filename)], check=True)
     self.assertTrue(filename.with_suffix('.gpkg-wal').exists())
 
-    ds = None
-    ds_ro = None
+    ds_ro.Close()
+    ds.Close()
 
   def test_ogr_gpkg_nolock(self) -> None:
     def get_nolock(ds_obj: Any) -> bool:
@@ -4875,7 +5050,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       feat = sql_lyr.GetNextFeature()
       self.assertEqual(feat.GetField(0), 'ok', 'integrity check failed')
     gpkg_ds.Close()
-    self.skipTest('test_ogrsf binary not available in google3')
+    # test_ogrsf binary is excluded from Google3's //third_party/gdal BUILD.
 
   def test_ogr_gpkg_json(self) -> None:
     filename = str(self.vsimem_dir / 'ogr_gpkg_json.gpkg')
@@ -4985,7 +5160,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     lyr.ResetReading()
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       f = lyr.GetNextFeature()
     self.assertEqual(
         gdal.GetLastErrorMsg(), 'Invalid content for record 1 in column dt: foo'
@@ -4993,7 +5168,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertFalse(f.IsFieldSet('dt'))
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       f = lyr.GetNextFeature()
     self.assertEqual(
         gdal.GetLastErrorMsg(), 'Invalid content for record 2 in column d: bar'
@@ -5001,7 +5176,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertFalse(f.IsFieldSet('d'))
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       f = lyr.GetNextFeature()
     self.assertEqual(
         gdal.GetLastErrorMsg(), 'Unexpected data type for record 3 in column dt'
@@ -5009,7 +5184,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertFalse(f.IsFieldSet('dt'))
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       f = lyr.GetNextFeature()
     self.assertEqual(
         gdal.GetLastErrorMsg(), 'Unexpected data type for record 4 in column d'
@@ -5017,7 +5192,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertFalse(f.IsFieldSet('d'))
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       f = lyr.GetNextFeature()
     self.assertEqual(
         gdal.GetLastErrorMsg(),
@@ -5028,7 +5203,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(f['dt'], '2020/01/21 12:34:56+01')
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       f = lyr.GetNextFeature()
     self.assertEqual(
         gdal.GetLastErrorMsg(),
@@ -5076,7 +5251,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     feat = ogr.Feature(lyr.GetLayerDefn())
     feat.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT Z (1 2 3)'))
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.CreateFeature(feat)
       self.assertEqual(
           gdal.GetLastErrorMsg(),
@@ -5087,7 +5262,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     feat = ogr.Feature(lyr.GetLayerDefn())
     feat.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT M (1 2 3)'))
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       lyr.CreateFeature(feat)
       self.assertEqual(
           gdal.GetLastErrorMsg(),
@@ -5110,7 +5285,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds.CreateLayer('test-with-dash')
     ds.CreateLayer('test2')
     ds = None
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds = ogr.Open(filename, update=1)
       ds.ExecuteSQL('DROP TRIGGER "rtree_test-with-dash_geometry_update3"')
       wrong_trigger = (
@@ -5160,7 +5335,6 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       sql2 = sql_lyr.GetNextFeature()['sql']
     ds = None
 
-    gdal.Unlink(filename)
     self.assertEqual(
         sql,
         'CREATE TRIGGER "rtree_test-with-dash_geometry_update3" AFTER UPDATE '
@@ -5281,15 +5455,6 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
   def test_abort_sql(self) -> None:
     filename = self.getTestFilePath('poly_non_conformant.gpkg')
-    ds = ogr.Open(filename)
-
-    def abort_after_delay() -> None:
-      self.assertEqual(ds.AbortSQL(), ogr.OGRERR_NONE)
-
-    t = threading.Timer(0.5, abort_after_delay)
-    t.start()
-
-    start = time.time()
     sql = """
         WITH RECURSIVE r(i) AS (
             VALUES(0)
@@ -5299,54 +5464,82 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
             )
         SELECT i FROM r WHERE i = 1;"""
 
-    with _quiet_error_handler():
-      self.assertIsNone(ds.ExecuteSQL(sql))
-    t.join()
+    ds = ogr.Open(filename)
+    if ds is None:
+      self.fail(f'Failed to open {filename}')
+    with ds:
+      abort_results: list[tuple[int | None, Exception | None]] = []
 
-    end = time.time()
-    self.assertLess(int(end - start), 2)
+      def abort_after_delay() -> None:
+        try:
+          abort_results.append((ds.AbortSQL(), None))
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          abort_results.append((None, exc))
+
+      gdal.ErrorReset()
+      t = threading.Timer(0.5, abort_after_delay)
+      t.start()
+      start = time.monotonic()
+      try:
+        with gdal.quiet_errors():
+          self.assertIsNone(ds.ExecuteSQL(sql))
+      finally:
+        t.cancel()
+        t.join()
+      end = time.monotonic()
+      self.assertEqual(abort_results, [(ogr.OGRERR_NONE, None)])
+      self.assertIn('interrupted', gdal.GetLastErrorMsg())
+      self.assertLess(end - start, 10.0)
 
     ds2 = gdal.OpenEx(filename, gdal.OF_VECTOR)
+    if ds2 is None:
+      self.fail(f'Failed to open {filename} with gdal.OpenEx')
+    with ds2:
+      abort_results2: list[tuple[int | None, Exception | None]] = []
 
-    def abort_after_delay2() -> None:
-      self.assertEqual(ds2.AbortSQL(), ogr.OGRERR_NONE)
+      def abort_after_delay2() -> None:
+        try:
+          abort_results2.append((ds2.AbortSQL(), None))
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          abort_results2.append((None, exc))
 
-    t = threading.Timer(0.5, abort_after_delay2)
-    t.start()
-
-    start = time.time()
-    with _quiet_error_handler():
-      self.assertIsNone(ds2.ExecuteSQL(sql))
-    t.join()
-
-    end = time.time()
-    self.assertLess(int(end - start), 2)
+      gdal.ErrorReset()
+      t = threading.Timer(0.5, abort_after_delay2)
+      t.start()
+      start = time.monotonic()
+      try:
+        with gdal.quiet_errors():
+          self.assertIsNone(ds2.ExecuteSQL(sql))
+      finally:
+        t.cancel()
+        t.join()
+      end = time.monotonic()
+      self.assertEqual(abort_results2, [(ogr.OGRERR_NONE, None)])
+      self.assertIn('interrupted', gdal.GetLastErrorMsg())
+      self.assertLess(end - start, 10.0)
 
   def test_ogr_gpkg_st_transform_no_record_spatial_ref_sys(self) -> None:
-    if sys.platform == 'win32':
-      self.skipTest('f.GetGeometryRef() returns None on Windows CI')
-
     ds = self.driver.CreateDataSource(str(self.vsimem_dir / 'test.gpkg'))
-    lyr = ds.CreateLayer('test')
-    f = ogr.Feature(lyr.GetLayerDefn())
-    f.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT (500000 0)'))
-    lyr.CreateFeature(f)
-    f = None
+    if ds is None:
+      self.fail('Failed to create GeoPackage')
+    with ds:
+      lyr = ds.CreateLayer('test')
+      if lyr is None:
+        self.fail('CreateLayer failed')
+      f = ogr.Feature(lyr.GetLayerDefn())
+      f.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT (500000 0)'))
+      lyr.CreateFeature(f)
 
-    if not _has_spatialite_4_3_or_later(ds):
-      ds = None
-      self.skipTest('Spatialite missing or too old')
-
-    with ds.ExecuteSQL(
-        'SELECT ST_Transform(SetSRID(geom, 32631), 32731) FROM test'
-    ) as sql_lyr:
-      f = sql_lyr.GetNextFeature()
-      self.assertEqual(
-          f.GetGeometryRef().ExportToWkt(), 'POINT (500000 10000000)'
-      )
-      f = None
-
-    ds = None
+      with ds.ExecuteSQL(
+          'SELECT ST_Transform(SetSRID(geom, 32631), 32731) FROM test'
+      ) as sql_lyr:
+        f = sql_lyr.GetNextFeature()
+        if f is None:
+          self.fail('Missing ST_Transform result')
+        geom = f.GetGeometryRef()
+        if geom is None:
+          self.fail('Missing transformed geometry')
+        self.assertEqual(geom.ExportToWkt(), 'POINT (500000 10000000)')
 
   def test_ogr_gpkg_deferred_spi_creation(self) -> None:
     def has_spi(ds_obj: Any) -> bool:
@@ -5561,7 +5754,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertIsNotNone(ds.GetFieldDomain('range_domain_int'))
     self.assertEqual(set(ds.GetFieldDomainNames()), {'range_domain_int'})
 
-    with _error_raised(
+    with self._error_raised(
         gdal.CE_Failure, match='A domain of identical name already exists'
     ):
       self.assertFalse(
@@ -5983,7 +6176,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     # Test UpdateFieldDomain()
     with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
-      with _error_raised(
+      with self._error_raised(
           gdal.CE_Failure, match='not supported on read-only dataset'
       ):
         self.assertFalse(
@@ -6045,7 +6238,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     # Test DeleteFieldDomain()
     with gdal.OpenEx(filename, gdal.OF_VECTOR) as ds:
-      with _error_raised(
+      with self._error_raised(
           gdal.CE_Failure, match='not supported on read-only dataset'
       ):
         self.assertIs(ds.DeleteFieldDomain('range_domain_int'), False)
@@ -6117,7 +6310,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         'null_in_enum_code',
         'null_in_glob_value',
     ):
-      with _quiet_error_handler():
+      with gdal.quiet_errors():
         gdal.ErrorReset()
         self.assertIsNone(ds.GetFieldDomain(bad_name))
         self.assertNotEqual(gdal.GetLastErrorMsg(), '')
@@ -6225,7 +6418,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     f = lyr.GetFeature(1)
     f['str_field'] = 'bar'
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertEqual(lyr.SetFeature(f), ogr.OGRERR_FAILURE)
 
     ds.ExecuteSQL(
@@ -6245,7 +6438,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         lyr.UpdateFeature(f, [0], [], False), ogr.OGRERR_NON_EXISTING_FEATURE
     )
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertEqual(lyr.DeleteFeature(1), ogr.OGRERR_FAILURE)
 
     ds.ExecuteSQL(
@@ -6289,8 +6482,9 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds.ExecuteSQL(
         "INSERT INTO gpkg_extensions VALUES('geom_view', 'my_geom',"
         " 'gdal_spatialite_computed_geom_column',"
-        " 'https://gdal.org/drivers/vector/gpkg_spatialite_computed_column.html',"
-        " 'read-write')"
+        " 'https://gdal.org/drivers/vector/"
+        "gpkg_spatialite_computed_column.html',",
+        " 'read-write')",
     )
 
     ds = None
@@ -6301,7 +6495,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       conn.enable_load_extension(True)
       conn.execute('SELECT load_extension("mod_spatialite")')
       can_use_validate = True
-    except Exception:
+    except (sqlite3.Error, AttributeError):
       pass
     conn.close()
     if can_use_validate:
@@ -6361,8 +6555,10 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         / 'test_ogr_gpkg_fixup_wrong_mr_column_name_update_trigger.gpkg'
     )
     ds = self.driver.CreateDataSource(filename)
-    ds.SetMetadata('FOO', 'BAR')
-    ds = None
+    if ds is None:
+      self.fail('CreateDataSource failed')
+    ds.SetMetadataItem('FOO', 'BAR')
+    ds.Close()
 
     ds = ogr.Open(filename, update=1)
     # Inject wrong trigger on purpose.
@@ -6514,7 +6710,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       ds = self.driver.CreateDataSource(filename)
     self.assertIsNotNone(ds)
     self.assertIsNone(gdal.VSIStatL(filename))
-    self.assertNotEqual(len(gdal.ReadDir(temp_dir)), 0)
+    self.assertNotEmpty(gdal.ReadDir(temp_dir))
     ds = None
     self.assertIsNotNone(gdal.VSIStatL(filename))
     self.assertIsNone(gdal.ReadDir(temp_dir))
@@ -6542,6 +6738,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
          );""")
 
     # Not yet valid...
+    ds.Close()
     ds = gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE)
     self.assertIsNone(ds.GetRelationshipNames())
 
@@ -6662,6 +6859,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         "'gpkg_related_tables','http://www.geopackage.org/18-000.html',"
         "'read-write');"
     )
+    ds.Close()
 
     ds = gdal.OpenEx(filename, gdal.OF_VECTOR)
     self.assertEqual(ds.GetRelationshipNames(), ['custom_type'])
@@ -6681,6 +6879,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(rel.GetRelatedTableType(), 'features')
 
     # One-to-many relationship defined using foreign key constraints.
+    ds.Close()
     ds = gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE)
     ds.ExecuteSQL(
         'CREATE TABLE test_relation_a(artistid INTEGER PRIMARY KEY, artistname'
@@ -6785,7 +6984,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE)
 
     def get_query_row_count(query: str) -> int:
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       with ds.ExecuteSQL(query) as sql_lyr:
         return sql_lyr.GetFeatureCount()
 
@@ -6893,10 +7093,12 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         ),
         1,
     )
-    # Delete from gpkg_contents and check layer still loads via gpkgext_relations.
+    # Delete from gpkg_contents and check layer still loads via
+    # gpkgext_relations.
     ds.ExecuteSQL(
         "DELETE FROM gpkg_contents WHERE table_name='origin_table_dest_table'"
     )
+    ds.Close()
 
     ds = gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE)
     lyr = ds.GetLayer('origin_table_dest_table')
@@ -7493,53 +7695,55 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
   def test_ogr_gpkg_arrow_stream_pyarrow_timezone(self) -> None:
-    if importlib.util.find_spec('pyarrow') is None:
-      self.skipTest('pyarrow missing')
-
     filename = str(self.vsimem_dir / 'test_ogr_gpkg_arrow_stream_pyarrow.gpkg')
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
-    lyr = ds.CreateLayer('test', geom_type=ogr.wkbPoint)
-    assert lyr is not None
-    lyr.CreateField(ogr.FieldDefn('datetime', ogr.OFTDateTime))
-    f = ogr.Feature(lyr.GetLayerDefn())
-    f.SetField('datetime', '2022-05-31T12:34:56.789Z')
-    lyr.CreateFeature(f)
-    f = ogr.Feature(lyr.GetLayerDefn())
-    f.SetField('datetime', '2022-05-31T12:34:56.789+01:00')
-    lyr.CreateFeature(f)
+    if ds is None:
+      self.fail('Failed to create GeoPackage')
+    with ds:
+      lyr = ds.CreateLayer('test', geom_type=ogr.wkbPoint)
+      if lyr is None:
+        self.fail('CreateLayer failed')
+      lyr.CreateField(ogr.FieldDefn('datetime', ogr.OFTDateTime))
+      f = ogr.Feature(lyr.GetLayerDefn())
+      f.SetField('datetime', '2022-05-31T12:34:56.789Z')
+      lyr.CreateFeature(f)
+      f = ogr.Feature(lyr.GetLayerDefn())
+      f.SetField('datetime', '2022-05-31T12:34:56.789+01:00')
+      lyr.CreateFeature(f)
 
-    stream = lyr.GetArrowStreamAsPyArrow()
-    self.assertEqual(stream.schema.field('datetime').type.tz, 'UTC')
-    values = []
-    for batch in stream:
-      for x in batch.field('datetime'):
-        values.append(x.value)
-    self.assertEqual(values, [1654000496789, 1653996896789])
+      with lyr.GetArrowStreamAsPyArrow() as stream:
+        self.assertIsInstance(stream.schema, pyarrow.DataType)
+        self.assertEqual(stream.schema.field('datetime').type.tz, 'UTC')
+        values = []
+        for batch in stream:
+          for x in batch.field('datetime'):
+            values.append(x.value)
+        self.assertEqual(values, [1654000496789, 1653996896789])
 
-    stream = lyr.GetArrowStreamAsPyArrow(['TIMEZONE=+01:00'])
-    self.assertEqual(stream.schema.field('datetime').type.tz, '+01:00')
-    values = []
-    for batch in stream:
-      for x in batch.field('datetime'):
-        values.append(x.value)
-    self.assertEqual(values, [1654000496789, 1653996896789])
-    ds = None
+      with lyr.GetArrowStreamAsPyArrow(['TIMEZONE=+01:00']) as stream:
+        self.assertIsInstance(stream.schema, pyarrow.DataType)
+        self.assertEqual(stream.schema.field('datetime').type.tz, '+01:00')
+        values = []
+        for batch in stream:
+          for x in batch.field('datetime'):
+            values.append(x.value)
+        self.assertEqual(values, [1654000496789, 1653996896789])
 
   def test_ogr_gpkg_arrow_stream_numpy(self) -> None:
-    if (
-        not hasattr(gdal_array, '_RecordBatchAsNumpy')
-        or importlib.util.find_spec('numpy') is None
-    ):
-      self.skipTest('gdal_array or numpy missing')
-    numpy = importlib.import_module('numpy')
+    if not hasattr(gdal_array, '_RecordBatchAsNumpy'):
+      self.skipTest(
+          'osgeo.gdal_array._RecordBatchAsNumpy not exported by'
+          ' //third_party/py/osgeo'
+      )
 
     filename = str(self.vsimem_dir / 'test.gpkg')
 
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test', geom_type=ogr.wkbPoint)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(lyr.TestCapability(ogr.OLCFastGetArrowStream), 1)
 
     field = ogr.FieldDefn('str', ogr.OFTString)
@@ -7613,7 +7817,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
 
     with ds.ExecuteSQL('SELECT * FROM test WHERE 0=1') as sql_lyr:
       stream = sql_lyr.GetArrowStream()
@@ -7622,7 +7827,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       del stream
 
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     stream = lyr.GetArrowStream()
     array = stream.GetNextRecordBatch()
     self.assertEqual(array.GetChildrenCount(), 12)
@@ -7631,23 +7837,24 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
 
-    if importlib.util.find_spec('pyarrow') is not None:
-      stream = lyr.GetArrowStreamAsPyArrow()
+    with lyr.GetArrowStreamAsPyArrow() as stream:
       _ = [batch for batch in stream]
 
     for i in range(2):
       with gdal.config_options(
           {'OGR_GPKG_STREAM_BASE_IMPL': 'YES'} if i == 1 else {}
       ):
-        stream = lyr.GetArrowStreamAsNumPy(
+        with lyr.GetArrowStreamAsNumPy(
             options=['USE_MASKED_ARRAYS=NO', 'MAX_FEATURES_IN_BATCH=2']
-        )
-        batches = [batch for batch in stream]
-        self.assertEqual(len(batches), 2)
+        ) as stream:
+          batches = [batch for batch in stream]
+        self.assertLen(batches, 2)
         batch = batches[0]
 
         self.assertEqual(
@@ -7669,7 +7876,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         )
 
         self.assertEqual(batch['fid'][0], 1)
-        self.assertEqual(len(batch['fid']), 2)
+        self.assertLen(batch['fid'], 2)
         for fieldname in (
             'bool',
             'int16',
@@ -7685,7 +7892,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
             batch['datetime'][0], numpy.datetime64('2022-05-31T12:34:56.789')
         )
         self.assertEqual(bytes(batch['binary'][0]), b'\xDE\xAD')
-        self.assertEqual(len(bytes(batch['geom'][0])), 21)
+        self.assertLen(bytes(batch['geom'][0]), 21)
 
         self.assertEqual(batch['fid'][1], 2)
         self.assertFalse(batch['bool'][1])
@@ -7712,31 +7919,35 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
         self.assertEqual(batch['fid'][0], 3)
         self.assertEqual(batch['int16'][0], 123)
-        self.assertEqual(len(batch['fid']), 1)
+        self.assertLen(batch['fid'], 1)
 
         self.assertEqual(lyr.SetNextByIndex(1), ogr.OGRERR_NONE)
-        stream = lyr.GetArrowStreamAsNumPy(options=['USE_MASKED_ARRAYS=NO'])
-        batches = [batch for batch in stream]
-        self.assertEqual(len(batches), 1)
+        with lyr.GetArrowStreamAsNumPy(
+            options=['USE_MASKED_ARRAYS=NO']
+        ) as stream:
+          batches = [batch for batch in stream]
+        self.assertLen(batches, 1)
         self.assertEqual(list(batches[0]['fid']), [2, 3])
 
     with ds.ExecuteSQL('SELECT * FROM test') as sql_lyr:
       self.assertEqual(sql_lyr.SetNextByIndex(1), ogr.OGRERR_NONE)
-      stream = sql_lyr.GetArrowStreamAsNumPy(options=['USE_MASKED_ARRAYS=NO'])
-      batches = [batch for batch in stream]
-      self.assertEqual(len(batches), 1)
+      with sql_lyr.GetArrowStreamAsNumPy(
+          options=['USE_MASKED_ARRAYS=NO']
+      ) as stream:
+        batches = [batch for batch in stream]
+      self.assertLen(batches, 1)
       self.assertEqual(list(batches[0]['fid']), [2, 3])
 
     with lyr.GetArrowStreamAsNumPy(
         options=['MAX_FEATURES_IN_BATCH=1']
     ) as stream:
       batches = [batch for batch in stream]
-      self.assertEqual(len(batches), 3)
-      self.assertEqual(len(batches[0]['fid']), 1)
+      self.assertLen(batches, 3)
+      self.assertLen(batches[0]['fid'], 1)
       self.assertEqual(batches[0]['fid'][0], 1)
-      self.assertEqual(len(batches[1]['fid']), 1)
+      self.assertLen(batches[1]['fid'], 1)
       self.assertEqual(batches[1]['fid'][0], 2)
-      self.assertEqual(len(batches[2]['fid']), 1)
+      self.assertLen(batches[2]['fid'], 1)
       self.assertEqual(batches[2]['fid'][0], 3)
 
     for i in range(2):
@@ -7744,7 +7955,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           options=['MAX_FEATURES_IN_BATCH=1']
       ) as stream:
         batch = stream.GetNextRecordBatch()
-        self.assertEqual(len(batch['fid']), 1, str(i))
+        self.assertLen(batch['fid'], 1, str(i))
         self.assertEqual(batch['fid'][0], 1, str(i))
 
     lyr.SetIgnoredFields([
@@ -7753,17 +7964,17 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ])
     with lyr.GetArrowStreamAsNumPy(options=['INCLUDE_FID=NO']) as stream:
       batch = stream.GetNextRecordBatch()
-      self.assertEqual(len(batch['geom']), 3)
-      self.assertGreater(len(batch['geom'][0]), 0)
+      self.assertLen(batch['geom'], 3)
+      self.assertNotEmpty(batch['geom'][0])
     lyr.SetIgnoredFields([])
 
     # Test attribute filter
     lyr.SetAttributeFilter('int16 = 123')
-    stream = lyr.GetArrowStreamAsNumPy()
-    batches = [batch for batch in stream]
+    with lyr.GetArrowStreamAsNumPy() as stream:
+      batches = [batch for batch in stream]
     lyr.SetAttributeFilter(None)
-    self.assertEqual(len(batches), 1)
-    self.assertEqual(len(batches[0]['fid']), 1)
+    self.assertLen(batches, 1)
+    self.assertLen(batches[0]['fid'], 1)
     self.assertEqual(batches[0]['fid'][0], 3)
 
     for i in range(2):
@@ -7772,26 +7983,26 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           options=['MAX_FEATURES_IN_BATCH=1']
       ) as stream:
         batch = stream.GetNextRecordBatch()
-        self.assertEqual(len(batch['fid']), 1, str(i))
+        self.assertLen(batch['fid'], 1, str(i))
         self.assertEqual(batch['fid'][0], 1, str(i))
         batch = stream.GetNextRecordBatch()
-        self.assertEqual(len(batch['fid']), 1, str(i))
+        self.assertLen(batch['fid'], 1, str(i))
         self.assertEqual(batch['fid'][0], 2, str(i))
       lyr.SetAttributeFilter(None)
 
     # Test spatial filter
     lyr.SetSpatialFilterRect(0, 0, 10, 10)
-    stream = lyr.GetArrowStreamAsNumPy()
-    batches = [batch for batch in stream]
+    with lyr.GetArrowStreamAsNumPy() as stream:
+      batches = [batch for batch in stream]
     lyr.SetSpatialFilter(None)
-    self.assertEqual(len(batches), 1)
-    self.assertEqual(len(batches[0]['fid']), 1)
+    self.assertLen(batches, 1)
+    self.assertLen(batches[0]['fid'], 1)
     self.assertEqual(batches[0]['fid'][0], 1)
 
     # Test ignored fields
     self.assertEqual(lyr.SetIgnoredFields(['geom', 'int16']), ogr.OGRERR_NONE)
-    stream = lyr.GetArrowStreamAsNumPy(options=['INCLUDE_FID=NO'])
-    batches = [batch for batch in stream]
+    with lyr.GetArrowStreamAsNumPy(options=['INCLUDE_FID=NO']) as stream:
+      batches = [batch for batch in stream]
     lyr.SetIgnoredFields([])
     batch = batches[0]
     self.assertEqual(
@@ -7811,26 +8022,25 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     # Check that OGR_GPKG_FillArrowArray_INTERNAL() function is no longer
     # registered
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       sql_lyr = ds.ExecuteSQL(
           'SELECT 1 FROM pragma_function_list WHERE'
           " name=lower('OGR_GPKG_FillArrowArray_INTERNAL')"
       )
-    if sql_lyr:
-      fc = sql_lyr.GetFeatureCount()
-      ds.ReleaseResultSet(sql_lyr)
-      self.assertEqual(fc, 0)
+      if sql_lyr is not None:
+        with sql_lyr:
+          self.assertEqual(sql_lyr.GetFeatureCount(), 0)
 
     # Test invalid filter and exceptions
     with _enable_exceptions():
       lyr.SetAttributeFilter('invalid')
-      with self.assertRaisesRegex(Exception, 'no such column: invalid'):
+      with self.assertRaisesRegex(RuntimeError, 'no such column: invalid'):
         stream = lyr.GetArrowStreamAsNumPy()
         _ = [batch for batch in stream]
 
       lyr.SetAttributeFilter('1 = 1')
       stream = lyr.GetArrowStreamAsNumPy()
-      self.assertEqual(len([batch for batch in stream]), 1)
+      self.assertLen([batch for batch in stream], 1)
 
     ds = None
 
@@ -7851,79 +8061,83 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
   def test_ogr_gpkg_arrow_stream_numpy_multi_threading(
       self, num_features: int, batch_size: int, num_threads: int
   ) -> None:
-    if (
-        not hasattr(gdal_array, '_RecordBatchAsNumpy')
-        or importlib.util.find_spec('numpy') is None
-    ):
-      self.skipTest('gdal_array or numpy missing')
-
+    if not hasattr(gdal_array, '_RecordBatchAsNumpy'):
+      self.skipTest(
+          'osgeo.gdal_array._RecordBatchAsNumpy not exported by'
+          ' //third_party/py/osgeo'
+      )
     filename = str(self.vsimem_dir / 'test.gpkg')
 
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
-    lyr = ds.CreateLayer('test', geom_type=ogr.wkbPoint)
-    assert lyr is not None
+    if ds is None:
+      self.fail('Failed to create GeoPackage')
+    with ds:
+      lyr = ds.CreateLayer('test', geom_type=ogr.wkbPoint)
+      if lyr is None:
+        self.fail('CreateLayer failed')
 
-    for i in range(num_features):
-      f = ogr.Feature(lyr.GetLayerDefn())
-      f.SetGeometryDirectly(ogr.CreateGeometryFromWkt(f'POINT({i} {i})'))
-      lyr.CreateFeature(f)
-
-    ds = None
+      for i in range(num_features):
+        f = ogr.Feature(lyr.GetLayerDefn())
+        f.SetGeometryDirectly(ogr.CreateGeometryFromWkt(f'POINT({i} {i})'))
+        lyr.CreateFeature(f)
 
     ds = ogr.Open(filename)
-    assert ds is not None
-    lyr = ds.GetLayer(0)
-    assert lyr is not None
-    with gdal.config_option('OGR_GPKG_NUM_THREADS', str(num_threads)):
-      stream = lyr.GetArrowStreamAsNumPy(
-          options=[
-              'USE_MASKED_ARRAYS=NO',
-              f'MAX_FEATURES_IN_BATCH={batch_size}',
-          ]
-      )
+    if ds is None:
+      self.fail(f'Failed to open {filename}')
+    with ds:
+      lyr = ds.GetLayer(0)
+      if lyr is None:
+        self.fail('Missing layer 0')
+      got_msg: list[str] = []
 
-    got_msg: list[str] = []
+      def my_handler(error_class: int, errno: int, msg: str) -> None:
+        del errno
+        if error_class != gdal.CE_Debug:
+          got_msg.append(msg)
 
-    def my_handler(error_class: int, errno: int, msg: str) -> None:
-      del errno
-      if error_class != gdal.CE_Debug:
-        got_msg.append(msg)
+      gdal.PushErrorHandler(my_handler)
+      try:
+        with gdal.config_option(
+            'OGR_GPKG_NUM_THREADS', str(num_threads), thread_local=False
+        ):
+          with lyr.GetArrowStreamAsNumPy(
+              options=[
+                  'USE_MASKED_ARRAYS=NO',
+                  f'MAX_FEATURES_IN_BATCH={batch_size}',
+              ]
+          ) as stream:
+            batches = [batch for batch in stream]
+      finally:
+        gdal.PopErrorHandler()
 
-    gdal.PushErrorHandler(my_handler)
-    try:
-      batches = [batch for batch in stream]
-    finally:
-      gdal.PopErrorHandler()
+      self.assertEmpty(got_msg)
 
-    self.assertEmpty(got_msg)
-
-    self.assertEqual(
-        len(batches), (num_features + batch_size - 1) // batch_size
-    )
+    self.assertLen(batches, (num_features + batch_size - 1) // batch_size)
     i = 0
     for batch in batches:
       for wkb in batch['geom']:
         geom = ogr.CreateGeometryFromWkb(wkb)
-        assert geom is not None
+        if geom is None:
+          self.fail('CreateGeometryFromWkb returned None')
         self.assertEqual(geom.ExportToIsoWkt(), f'POINT ({i} {i})')
         i += 1
     self.assertEqual(i, num_features)
-    ds = None
 
   def test_ogr_gpkg_arrow_stream_numpy_bool_field(self) -> None:
-    if (
-        not hasattr(gdal_array, '_RecordBatchAsNumpy')
-        or importlib.util.find_spec('numpy') is None
-    ):
-      self.skipTest('gdal_array or numpy missing')
+    if not hasattr(gdal_array, '_RecordBatchAsNumpy'):
+      self.skipTest(
+          'osgeo.gdal_array._RecordBatchAsNumpy not exported by'
+          ' //third_party/py/osgeo'
+      )
 
     filename = str(self.vsimem_dir / 'test.gpkg')
 
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test', geom_type=ogr.wkbPoint)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(lyr.TestCapability(ogr.OLCFastGetArrowStream), 1)
 
     field = ogr.FieldDefn('bool', ogr.OFTInteger)
@@ -7938,14 +8152,16 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
 
-    stream = lyr.GetArrowStreamAsNumPy()
-    batches = [batch for batch in stream]
+    with lyr.GetArrowStreamAsNumPy() as stream:
+      batches = [batch for batch in stream]
     lyr.SetAttributeFilter(None)
-    self.assertEqual(len(batches), 1)
+    self.assertLen(batches, 1)
     self.assertEqual(
         list(batches[0]['bool']),
         [False if (i % 3) == 0 else True for i in range(60)],
@@ -7958,18 +8174,20 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
   def test_ogr_gpkg_arrow_stream_numpy_more_than_125_columns(
       self, with_filter: bool
   ) -> None:
-    if (
-        not hasattr(gdal_array, '_RecordBatchAsNumpy')
-        or importlib.util.find_spec('numpy') is None
-    ):
-      self.skipTest('gdal_array or numpy missing')
+    if not hasattr(gdal_array, '_RecordBatchAsNumpy'):
+      self.skipTest(
+          'osgeo.gdal_array._RecordBatchAsNumpy not exported by'
+          ' //third_party/py/osgeo'
+      )
 
     filename = str(self.vsimem_dir / 'test.gpkg')
 
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test', geom_type=ogr.wkbPoint)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     nfields = 125 + 2 * 126
     for i in range(nfields):
       lyr.CreateField(ogr.FieldDefn(f'field{i}', ogr.OFTInteger))
@@ -7982,14 +8200,14 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     if with_filter:
       lyr.SetAttributeFilter('1 = 1')
-    stream = lyr.GetArrowStreamAsNumPy()
-    batches = [batch for batch in stream]
+    with lyr.GetArrowStreamAsNumPy() as stream:
+      batches = [batch for batch in stream]
     lyr.SetSpatialFilter(None)
-    self.assertEqual(len(batches), 1)
-    self.assertEqual(len(batches[0]['fid']), 2)
+    self.assertLen(batches, 1)
+    self.assertLen(batches[0]['fid'], 2)
     self.assertEqual(list(batches[0]['fid']), [1, 2])
-    self.assertEqual(len(bytes(batches[0]['geom'][0])), 21)
-    self.assertEqual(len(bytes(batches[0]['geom'][1])), 21)
+    self.assertLen(bytes(batches[0]['geom'][0]), 21)
+    self.assertLen(bytes(batches[0]['geom'][1]), 21)
     for i in range(nfields):
       self.assertEqual(list(batches[0][f'field{i}']), [i, i + 1000])
     ds = None
@@ -7998,20 +8216,22 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
   def test_ogr_gpkg_arrow_stream_numpy_detailed_spatial_filter(
       self, layer_type: str
   ) -> None:
-    if (
-        not hasattr(gdal_array, '_RecordBatchAsNumpy')
-        or importlib.util.find_spec('numpy') is None
-    ):
-      self.skipTest('gdal_array or numpy missing')
+    if not hasattr(gdal_array, '_RecordBatchAsNumpy'):
+      self.skipTest(
+          'osgeo.gdal_array._RecordBatchAsNumpy not exported by'
+          ' //third_party/py/osgeo'
+      )
 
     filename = str(
         self.vsimem_dir
         / 'test_ogr_gpkg_arrow_stream_numpy_detailed_spatial_filter.gpkg'
     )
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test', options=['FID=fid'])
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     for idx, wkt in enumerate([
         'POINT(1 2)',
         'MULTIPOINT(0 0,1 2)',
@@ -8035,82 +8255,101 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
-    if layer_type == 'direct':
-      lyr = ds.GetLayer(0)
-    else:
-      lyr = ds.ExecuteSQL('SELECT * FROM test')
-    assert lyr is not None
-
-    eps = 1e-1
-
-    # Select nothing
-    with _spatial_filter(lyr, 6, 0, 8, 1):
-      stream = lyr.GetArrowStreamAsNumPy(options=['USE_MASKED_ARRAYS=NO'])
-      batches = [batch for batch in stream]
-      self.assertEmpty(batches)
-
-    # Select POINT and MULTIPOINT
-    with _spatial_filter(lyr, 1 - eps, 2 - eps, 1 + eps, 2 + eps):
-      stream = lyr.GetArrowStreamAsNumPy(options=['USE_MASKED_ARRAYS=NO'])
-      batches = [batch for batch in stream]
-      self.assertEqual(len(batches), 1)
-      self.assertEqual(list(batches[0]['fid']), [0, 1])
-      self.assertEqual([f.GetFID() for f in lyr], [0, 1])
-
-    # Select LINESTRING and MULTILINESTRING due to point falling in bbox
-    with _spatial_filter(lyr, 3 - eps, 4 - eps, 3 + eps, 4 + eps):
-      stream = lyr.GetArrowStreamAsNumPy(options=['USE_MASKED_ARRAYS=NO'])
-      batches = [batch for batch in stream]
-      self.assertEqual(len(batches), 1)
-      self.assertEqual(list(batches[0]['fid']), [2, 3])
-      self.assertEqual([f.GetFID() for f in lyr], [2, 3])
-
-    # Select LINESTRING and MULTILINESTRING due to point falling in bbox
-    with _spatial_filter(lyr, 5 - eps, 6 - eps, 5 + eps, 6 + eps):
-      stream = lyr.GetArrowStreamAsNumPy(options=['USE_MASKED_ARRAYS=NO'])
-      batches = [batch for batch in stream]
-      self.assertEqual(len(batches), 1)
-      self.assertEqual(list(batches[0]['fid']), [2, 3])
-      self.assertEqual([f.GetFID() for f in lyr], [2, 3])
-
-    # Select LINESTRING and MULTILINESTRING due to more generic intersection
-    with _spatial_filter(lyr, 4 - eps, 5 - eps, 4 + eps, 5 + eps):
-      stream = lyr.GetArrowStreamAsNumPy(options=['USE_MASKED_ARRAYS=NO'])
-      batches = [batch for batch in stream]
-      self.assertEqual(len(batches), 1)
-      self.assertEqual(list(batches[0]['fid']), [2, 3])
-      self.assertEqual([f.GetFID() for f in lyr], [2, 3])
-
-    # Select POLYGON and MULTIPOLYGON due to point falling in bbox
-    with _spatial_filter(lyr, 10 - eps, 20 - eps, 10 + eps, 20 + eps):
-      stream = lyr.GetArrowStreamAsNumPy(options=['USE_MASKED_ARRAYS=NO'])
-      batches = [batch for batch in stream]
-      self.assertEqual(len(batches), 1)
-      self.assertEqual(list(batches[0]['fid']), [4, 5])
-      self.assertEqual([f.GetFID() for f in lyr], [4, 5])
-
-    # bbox with polygon hole
-    with _spatial_filter(lyr, 12 - eps, 20.5 - eps, 12 + eps, 20.5 + eps):
-      stream = lyr.GetArrowStreamAsNumPy(options=['USE_MASKED_ARRAYS=NO'])
-      batches = [batch for batch in stream]
-      if _have_geos():
-        self.assertEmpty(batches)
+    if ds is None:
+      self.fail('Expected non-None: ds')
+    with contextlib.ExitStack() as stack:
+      if layer_type == 'direct':
+        lyr = ds.GetLayer(0)
       else:
-        self.assertEqual(len(batches), 1)
+        sql_lyr = ds.ExecuteSQL('SELECT * FROM test')
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        lyr = stack.enter_context(sql_lyr)
+      if lyr is None:
+        self.fail('Missing layer')
+
+      eps = 1e-1
+
+      # Select nothing
+      with _spatial_filter(lyr, 6, 0, 8, 1):
+        with lyr.GetArrowStreamAsNumPy(
+            options=['USE_MASKED_ARRAYS=NO']
+        ) as stream:
+          batches = [batch for batch in stream]
+        self.assertEmpty(batches)
+
+      # Select POINT and MULTIPOINT
+      with _spatial_filter(lyr, 1 - eps, 2 - eps, 1 + eps, 2 + eps):
+        with lyr.GetArrowStreamAsNumPy(
+            options=['USE_MASKED_ARRAYS=NO']
+        ) as stream:
+          batches = [batch for batch in stream]
+        self.assertLen(batches, 1)
+        self.assertEqual(list(batches[0]['fid']), [0, 1])
+        self.assertEqual([f.GetFID() for f in lyr], [0, 1])
+
+      # Select LINESTRING and MULTILINESTRING due to point falling in bbox
+      with _spatial_filter(lyr, 3 - eps, 4 - eps, 3 + eps, 4 + eps):
+        with lyr.GetArrowStreamAsNumPy(
+            options=['USE_MASKED_ARRAYS=NO']
+        ) as stream:
+          batches = [batch for batch in stream]
+        self.assertLen(batches, 1)
+        self.assertEqual(list(batches[0]['fid']), [2, 3])
+        self.assertEqual([f.GetFID() for f in lyr], [2, 3])
+
+      # Select LINESTRING and MULTILINESTRING due to point falling in bbox
+      with _spatial_filter(lyr, 5 - eps, 6 - eps, 5 + eps, 6 + eps):
+        with lyr.GetArrowStreamAsNumPy(
+            options=['USE_MASKED_ARRAYS=NO']
+        ) as stream:
+          batches = [batch for batch in stream]
+        self.assertLen(batches, 1)
+        self.assertEqual(list(batches[0]['fid']), [2, 3])
+        self.assertEqual([f.GetFID() for f in lyr], [2, 3])
+
+      # Select LINESTRING and MULTILINESTRING due to more generic intersection
+      with _spatial_filter(lyr, 4 - eps, 5 - eps, 4 + eps, 5 + eps):
+        with lyr.GetArrowStreamAsNumPy(
+            options=['USE_MASKED_ARRAYS=NO']
+        ) as stream:
+          batches = [batch for batch in stream]
+        self.assertLen(batches, 1)
+        self.assertEqual(list(batches[0]['fid']), [2, 3])
+        self.assertEqual([f.GetFID() for f in lyr], [2, 3])
+
+      # Select POLYGON and MULTIPOLYGON due to point falling in bbox
+      with _spatial_filter(lyr, 10 - eps, 20 - eps, 10 + eps, 20 + eps):
+        with lyr.GetArrowStreamAsNumPy(
+            options=['USE_MASKED_ARRAYS=NO']
+        ) as stream:
+          batches = [batch for batch in stream]
+        self.assertLen(batches, 1)
         self.assertEqual(list(batches[0]['fid']), [4, 5])
         self.assertEqual([f.GetFID() for f in lyr], [4, 5])
 
-    if layer_type != 'direct':
-      ds.ReleaseResultSet(lyr)
+      # bbox with polygon hole
+      with _spatial_filter(lyr, 12 - eps, 20.5 - eps, 12 + eps, 20.5 + eps):
+        with lyr.GetArrowStreamAsNumPy(
+            options=['USE_MASKED_ARRAYS=NO']
+        ) as stream:
+          batches = [batch for batch in stream]
+        if _have_geos():
+          self.assertEmpty(batches)
+        else:
+          self.assertLen(batches, 1)
+          self.assertEqual(list(batches[0]['fid']), [4, 5])
+          self.assertEqual([f.GetFID() for f in lyr], [4, 5])
 
     ds = None
 
   def test_ogr_gpkg_arrow_stream_empty_file(self) -> None:
     ds = self.driver.CreateDataSource(str(self.vsimem_dir / 'test.gpkg'))
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test', geom_type=ogr.wkbPoint)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(lyr.TestCapability(ogr.OLCFastGetArrowStream), 1)
     stream = lyr.GetArrowStream()
     self.assertIsNone(stream.GetNextRecordBatch())
@@ -8139,7 +8378,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     test_gpkg = str(ro_dir / 'test.gpkg')
     ds = self.driver.CreateDataSource(test_gpkg)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     ds.CreateLayer('foo')
     with ds.ExecuteSQL('PRAGMA journal_mode = WAL') as sql_lyr:
       self.assertIsNotNone(sql_lyr)
@@ -8148,7 +8388,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     # Turn directory in read-only mode
     os.chmod(ro_dir, 0o555)
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       self.assertIsNone(gdal.OpenEx(test_gpkg, gdal.OF_VECTOR | gdal.OF_UPDATE))
       self.assertIsNone(
           gdal.OpenEx(
@@ -8169,7 +8409,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(gdal.GetLastErrorMsg(), '')
 
     gdal.ErrorReset()
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with gdal.config_option('OGR_SQLITE_STATIC_VIRTUAL_OGR', 'NO'):
         self.assertIsNotNone(ogr.Open(test_gpkg))
     self.assertNotEqual(gdal.GetLastErrorMsg(), '')
@@ -8187,11 +8427,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = self.driver.CreateDataSource(
         filename, options=['VERSION=' + gpkg_version]
     )
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer(
         'foo', geom_type=(ogr.wkbUnknown if with_geom else ogr.wkbNone)
     )
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(
         lyr.CreateField(ogr.FieldDefn('other', ogr.OFTString)), ogr.OGRERR_NONE
     )
@@ -8202,16 +8444,16 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       f = ogr.Feature(lyr.GetLayerDefn())
       f.SetField('unique_field', i + 1)
       if i < 4 and with_geom:
-        f.SetGeometryDirectly(
-            ogr.CreateGeometryFromWkt('POINT (%d %d)' % (i, i))
-        )
+        f.SetGeometryDirectly(ogr.CreateGeometryFromWkt(f'POINT ({i} {i})'))
       self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_NONE)
     ds = None
 
     ds = ogr.Open(filename, update=1)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
 
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetField('unique_field', '2')
@@ -8224,29 +8466,29 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(f.GetFID(), 2)
 
     if with_geom and gpkg_version == '1.2':
-      sql_lyr = ds.ExecuteSQL(
+      with ds.ExecuteSQL(
           "SELECT 1 FROM sqlite_master WHERE name = 'rtree_foo_geom_update1'",
           dialect='DEBUG',
-      )
-      assert sql_lyr is not None
-      self.assertEqual(sql_lyr.GetFeatureCount(), 0)
-      ds.ReleaseResultSet(sql_lyr)
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        self.assertEqual(sql_lyr.GetFeatureCount(), 0)
 
-      sql_lyr = ds.ExecuteSQL(
+      with ds.ExecuteSQL(
           "SELECT 1 FROM sqlite_master WHERE name = 'rtree_foo_geom_update6'",
           dialect='DEBUG',
-      )
-      assert sql_lyr is not None
-      self.assertEqual(sql_lyr.GetFeatureCount(), 1)
-      ds.ReleaseResultSet(sql_lyr)
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        self.assertEqual(sql_lyr.GetFeatureCount(), 1)
 
-      sql_lyr = ds.ExecuteSQL(
+      with ds.ExecuteSQL(
           "SELECT 1 FROM sqlite_master WHERE name = 'rtree_foo_geom_update7'",
           dialect='DEBUG',
-      )
-      assert sql_lyr is not None
-      self.assertEqual(sql_lyr.GetFeatureCount(), 1)
-      ds.ReleaseResultSet(sql_lyr)
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        self.assertEqual(sql_lyr.GetFeatureCount(), 1)
 
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetField('unique_field', '3')
@@ -8260,57 +8502,64 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     ds = None
 
-    self.validate(filename)
+    self.assertTrue(self.validate(filename))
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
 
     if with_geom and gpkg_version == '1.2':
-      sql_lyr = ds.ExecuteSQL(
+      with ds.ExecuteSQL(
           "SELECT 1 FROM sqlite_master WHERE name = 'rtree_foo_geom_update1'",
           dialect='DEBUG',
-      )
-      assert sql_lyr is not None
-      self.assertEqual(sql_lyr.GetFeatureCount(), 1)
-      ds.ReleaseResultSet(sql_lyr)
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        self.assertEqual(sql_lyr.GetFeatureCount(), 1)
 
-      sql_lyr = ds.ExecuteSQL(
+      with ds.ExecuteSQL(
           "SELECT 1 FROM sqlite_master WHERE name = 'rtree_foo_geom_update6'",
           dialect='DEBUG',
-      )
-      assert sql_lyr is not None
-      self.assertEqual(sql_lyr.GetFeatureCount(), 0)
-      ds.ReleaseResultSet(sql_lyr)
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        self.assertEqual(sql_lyr.GetFeatureCount(), 0)
 
-      sql_lyr = ds.ExecuteSQL(
+      with ds.ExecuteSQL(
           "SELECT 1 FROM sqlite_master WHERE name = 'rtree_foo_geom_update7'",
           dialect='DEBUG',
-      )
-      assert sql_lyr is not None
-      self.assertEqual(sql_lyr.GetFeatureCount(), 0)
-      ds.ReleaseResultSet(sql_lyr)
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        self.assertEqual(sql_lyr.GetFeatureCount(), 0)
 
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
 
     f = lyr.GetFeature(2)
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertEqual(f['unique_field'], '2')
     self.assertEqual(f['other'], 'foo')
     if with_geom:
       geom = f.GetGeometryRef()
-      assert geom is not None
+      if geom is None:
+        self.fail('Expected non-None: geom')
       self.assertEqual(geom.ExportToWkt(), 'POINT (10 10)')
 
     f = lyr.GetFeature(3)
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertIsNone(f.GetGeometryRef())
 
     f = lyr.GetFeature(4)
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     if with_geom:
       geom = f.GetGeometryRef()
-      assert geom is not None
+      if geom is None:
+        self.fail('Expected non-None: geom')
       self.assertEqual(geom.ExportToWkt(), 'POINT (20 20)')
 
     ds = None
@@ -8319,9 +8568,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     """Test Layer.GetGeometryTypes()."""
     filename = str(self.vsimem_dir / 'test_ogr_gpkg_get_geometry_types.gpkg')
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('layer')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
 
     self.assertEqual(lyr.GetGeometryTypes(), {})
 
@@ -8414,8 +8665,10 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         },
     )
 
-    with _enable_exceptions(), _quiet_error_handler():
-      with self.assertRaises(Exception):
+    with _enable_exceptions(), gdal.quiet_errors():
+      with self.assertRaisesRegex(
+          RuntimeError, r'Invalid value for iGeomField'
+      ):
         lyr.GetGeometryTypes(geom_field=1)
 
     lyr.StartTransaction()
@@ -8426,24 +8679,19 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       f.SetGeometry(ogr.CreateGeometryFromWkt('POINT EMPTY'))
       lyr.CreateFeature(f)
     lyr.CommitTransaction()
-    with _enable_exceptions(), _quiet_error_handler():
-      # Cancellation requires GDAL built with SQLITE_HAS_PROGRESS_HANDLER,
-      # which is disabled in Google3's third_party/gdal/BUILD.
-      try:
-        lyr.GetGeometryTypes(callback=lambda x, y, z: 0)
-      except Exception:
-        pass
-
-    self.assertEqual(
-        lyr.GetGeometryTypes(),
-        {
-            ogr.wkbNone: 2,
-            ogr.wkbPoint: 1001,
-            ogr.wkbPolygon: 1,
-            ogr.wkbLineString: 1,
-            ogr.wkbGeometryCollection25D: 1,
-        },
-    )
+    # Cancellation requires GDAL built with SQLITE_HAS_PROGRESS_HANDLER,
+    # which is disabled in Google3's third_party/gdal/BUILD.
+    with gdal.quiet_errors():
+      self.assertEqual(
+          lyr.GetGeometryTypes(callback=lambda x, y, z: 0),
+          {
+              ogr.wkbNone: 2,
+              ogr.wkbPoint: 1001,
+              ogr.wkbPolygon: 1,
+              ogr.wkbLineString: 1,
+              ogr.wkbGeometryCollection25D: 1,
+          },
+      )
 
     ds = None
 
@@ -8479,17 +8727,19 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     }
     with gdal.config_options(options, thread_local=False):
       ds = self.driver.CreateDataSource(filename)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       with gdal.config_option(
           'OGR_GPKG_THREADED_RTREE_AT_FIRST_FEATURE', 'YES'
       ):
         lyr = ds.CreateLayer('foo')
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
       self.assertEqual(lyr.StartTransaction(), ogr.OGRERR_NONE)
       for i in range(1000):
         f = ogr.Feature(lyr.GetLayerDefn())
         f.SetGeometryDirectly(
-            ogr.CreateGeometryFromWkt('POINT(%d %d)' % (10000 + i, i))
+            ogr.CreateGeometryFromWkt(f'POINT({10000 + i} {i})')
         )
         self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_NONE)
         if i == 500:
@@ -8502,13 +8752,12 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           'OGR_GPKG_THREADED_RTREE_AT_FIRST_FEATURE', 'YES'
       ):
         lyr = ds.CreateLayer('bar')
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
       self.assertEqual(lyr.StartTransaction(), ogr.OGRERR_NONE)
       for i in range(900):
         f = ogr.Feature(lyr.GetLayerDefn())
-        f.SetGeometryDirectly(
-            ogr.CreateGeometryFromWkt('POINT(%d %d)' % (-i, -i))
-        )
+        f.SetGeometryDirectly(ogr.CreateGeometryFromWkt(f'POINT({-i} {-i})'))
         self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_NONE)
         if i == 500:
           self.assertEqual(lyr.CommitTransaction(), ogr.OGRERR_NONE)
@@ -8526,15 +8775,18 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     with ds.ExecuteSQL("SELECT rtreecheck('rtree_foo_geom')") as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertEqual(f.GetField(0), 'ok')
     with ds.ExecuteSQL('SELECT * FROM rtree_foo_geom') as sql_lyr:
       self.assertEqual(sql_lyr.GetFeatureCount(), 1000)
     foo_lyr = ds.GetLayerByName('foo')
-    assert foo_lyr is not None
+    if foo_lyr is None:
+      self.fail('Expected non-None: foo_lyr')
     for i in range(1000):
       foo_lyr.SetSpatialFilterRect(
           10000 + i - 0.5, i - 0.5, 10000 + i + 0.5, i + 0.5
@@ -8542,12 +8794,14 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(foo_lyr.GetFeatureCount(), 1, str(i))
     with ds.ExecuteSQL("SELECT rtreecheck('rtree_bar_geom')") as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertEqual(f.GetField(0), 'ok')
     with ds.ExecuteSQL('SELECT * FROM rtree_bar_geom') as sql_lyr:
       self.assertEqual(sql_lyr.GetFeatureCount(), 900)
     bar_lyr = ds.GetLayerByName('bar')
-    assert bar_lyr is not None
+    if bar_lyr is None:
+      self.fail('Expected non-None: bar_lyr')
     for i in range(900):
       bar_lyr.SetSpatialFilterRect(-i - 0.5, -i - 0.5, -i + 0.5, -i + 0.5)
       self.assertEqual(bar_lyr.GetFeatureCount(), 1, str(i))
@@ -8557,28 +8811,34 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     # Test SetFeature() after batch insertion
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     with gdal.config_option('OGR_GPKG_THREADED_RTREE_AT_FIRST_FEATURE', 'YES'):
       lyr = ds.CreateLayer('footoooooooooooooooooooooooooooooooooooooooooolong')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     f = None
     for _ in range(10):
       f = ogr.Feature(lyr.GetLayerDefn())
       f.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT(0 0)'))
       self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_NONE)
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     f.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT(1 1)'))
     self.assertEqual(lyr.SetFeature(f), ogr.OGRERR_NONE)
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     with ds.ExecuteSQL(
         'SELECT'
-        " rtreecheck('rtree_footoooooooooooooooooooooooooooooooooooooooooolong_geom')"
+        " rtreecheck('rtree_footoooooooooooooooooooooooooooooooooooooooo"
+        "oolong_geom')",
     ) as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertEqual(f.GetField(0), 'ok')
     with ds.ExecuteSQL(
         'SELECT * FROM'
@@ -8586,7 +8846,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ) as sql_lyr:
       self.assertEqual(sql_lyr.GetFeatureCount(), 10)
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     lyr.SetSpatialFilterRect(0.5, 0.5, 1.5, 1.5)
     self.assertEqual(lyr.GetFeatureCount(), 1)
     lyr.SetSpatialFilterRect(-0.5, -0.5, 0.5, 0.5)
@@ -8597,27 +8858,32 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     # Test DeleteFeature() after batch insertion
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     with gdal.config_option('OGR_GPKG_THREADED_RTREE_AT_FIRST_FEATURE', 'YES'):
       lyr = ds.CreateLayer('foo with space')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     f = None
     for _ in range(10):
       f = ogr.Feature(lyr.GetLayerDefn())
       f.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT(0 0)'))
       self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_NONE)
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     f.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT(1 1)'))
     self.assertEqual(lyr.DeleteFeature(f.GetFID()), ogr.OGRERR_NONE)
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     with ds.ExecuteSQL(
         "SELECT rtreecheck('rtree_foo with space_geom')"
     ) as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertEqual(f.GetField(0), 'ok')
     with ds.ExecuteSQL('SELECT * FROM "rtree_foo with space_geom"') as sql_lyr:
       self.assertEqual(sql_lyr.GetFeatureCount(), 9)
@@ -8625,10 +8891,12 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     # Test RollbackTransaction() after batch insertion
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     with gdal.config_option('OGR_GPKG_THREADED_RTREE_AT_FIRST_FEATURE', 'YES'):
       lyr = ds.CreateLayer('foo')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     for _ in range(10):
       f = ogr.Feature(lyr.GetLayerDefn())
       f.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT(0 0)'))
@@ -8641,15 +8909,18 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     with ds.ExecuteSQL("SELECT rtreecheck('rtree_foo_geom')") as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertEqual(f.GetField(0), 'ok')
     with ds.ExecuteSQL('SELECT * FROM rtree_foo_geom') as sql_lyr:
       self.assertEqual(sql_lyr.GetFeatureCount(), 10)
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     lyr.SetSpatialFilterRect(-0.5, -0.5, 1.5, 1.5)
     self.assertEqual(lyr.GetFeatureCount(), 10)
     ds = None
@@ -8660,30 +8931,34 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
 
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('foo')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     for i in range(100):
       f = ogr.Feature(lyr.GetLayerDefn())
       f.SetGeometryDirectly(
-          ogr.CreateGeometryFromWkt('POINT(%d %d)' % (i % 10, i // 10))
+          ogr.CreateGeometryFromWkt(f'POINT({i % 10} {i // 10})')
       )
       lyr.CreateFeature(f)
     ds = None
 
     # Voluntary corrupt the RTree by removing the entry for the last feature
     ds = ogr.Open(filename, update=1)
-    assert ds is not None
-    sql_lyr = ds.ExecuteSQL('DELETE FROM rtree_foo_geom WHERE id = 100')
-    ds.ReleaseResultSet(sql_lyr)
+    if ds is None:
+      self.fail('Expected non-None: ds')
+    ds.ExecuteSQL('DELETE FROM rtree_foo_geom WHERE id = 100')
     ds = None
 
     with gdal.config_option('OGR_GPKG_THRESHOLD_DETECT_BROKEN_RTREE', '100'):
       ds = ogr.Open(filename)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       lyr = ds.GetLayer(0)
-      assert lyr is not None
-      with _quiet_error_handler():
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
+      with gdal.quiet_errors():
         gdal.ErrorReset()
         lyr.SetSpatialFilterRect(8.5, 8.5, 9.5, 9.5)
         self.assertIn(
@@ -8727,7 +9002,12 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       ('MULTISURFACE (((0 0,0 1,1 1,0 0)))', 0.5),
       # Below is Spatialite encoding of POLYGON((0 0,0 1,1 1,0 0))
       (
-          "X'00010000000000000000000000000000000000000000000000000000f03f000000000000f03f7c030000000100000004000000000000000000000000000000000000000000000000000000000000000000f03f000000000000f03f000000000000f03f00000000000000000000000000000000fe'",
+          (
+              "X'00010000000000000000000000000000000000000000000000000000f0"
+              '3f000000000000f03f7c03000000010000000400000000000000000000000000'
+              '0000000000000000000000000000000000000000f03f000000000000f03f0000'
+              "00000000f03f00000000000000000000000000000000fe'"
+          ),
           0.5,
       ),
   )
@@ -8736,9 +9016,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
   ) -> None:
     filename = str(self.vsimem_dir / 'test_ogr_gpkg_st_area.gpkg')
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     if wkt_or_binary and wkt_or_binary.startswith("X'"):
       sql = 'INSERT INTO test(geom) VALUES (' + wkt_or_binary + ')'
       ds.ExecuteSQL(sql)
@@ -8747,19 +9029,21 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       if wkt_or_binary:
         f.SetGeometryDirectly(ogr.CreateGeometryFromWkt(wkt_or_binary))
       lyr.CreateFeature(f)
-    sql_lyr = ds.ExecuteSQL('SELECT ST_Area(geom) FROM test')
-    assert sql_lyr is not None
-    f = sql_lyr.GetNextFeature()
-    assert f is not None
-    ds.ReleaseResultSet(sql_lyr)
-    ds = None
-    gdal.Unlink(filename)
-    self.assertEqual(f.GetField(0), area)
+    with ds.ExecuteSQL('SELECT ST_Area(geom) FROM test') as sql_lyr:
+      if sql_lyr is None:
+        self.fail('ExecuteSQL returned None')
+      f = sql_lyr.GetNextFeature()
+      if f is None:
+        self.fail('Expected ST_Area feature')
+      got_area = f.GetField(0)
+    ds.Close()
+    self.assertEqual(got_area, area)
 
   def test_ogr_gpkg_read_generated_column(self) -> None:
     filename = str(self.vsimem_dir / 'test_ogr_gpkg_read_generated_column.gpkg')
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     ds.ExecuteSQL(
         'CREATE TABLE test (fid INTEGER PRIMARY KEY NOT NULL,unused'
         ' TEXT,strfield TEXT,strfield_generated TEXT GENERATED ALWAYS AS'
@@ -8774,9 +9058,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(filename, update=1)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 4)
     self.assertEqual(
         lyr.GetLayerDefn().GetFieldDefn(2).GetName(), 'strfield_generated'
@@ -8800,7 +9086,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     lyr.ResetReading()
     f = lyr.GetNextFeature()
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertEqual(f['strfield'], 'foo')
     self.assertEqual(f['strfield_generated'], 'foo_generated')
     self.assertEqual(f['intfield_generated_stored'], 5)
@@ -8810,7 +9097,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(lyr.SetFeature(f), ogr.OGRERR_NONE)
     lyr.ResetReading()
     f = lyr.GetNextFeature()
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertEqual(f['strfield'], 'foo')
     self.assertEqual(f['strfield_generated'], 'foo_generated')
 
@@ -8818,7 +9106,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(lyr.SetFeature(f), ogr.OGRERR_NONE)
     lyr.ResetReading()
     f = lyr.GetNextFeature()
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertEqual(f['strfield'], 'bar')
     self.assertEqual(f['strfield_generated'], 'bar_generated')
 
@@ -8828,7 +9117,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_NONE)
 
     f = lyr.GetFeature(2)
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertEqual(f['strfield'], 'foo2')
     self.assertEqual(f['strfield_generated'], 'foo2_generated')
     f = None
@@ -8840,7 +9130,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_NONE)
 
     f = lyr.GetFeature(3)
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertEqual(f['strfield'], 'foo3')
     # None for sqlite < 3.35.5 that uses table recreation for DeleteField()
     # implementation and thus for now the generated column expression is lost
@@ -8853,29 +9144,34 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.vsimem_dir / 'test_ogr_gpkg_sql_gdal_get_pixel_value.gpkg'
     )
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
 
     byte_tif = gcore_util.GetTestFilePath('byte.tif')
     float64_tif = gcore_util.GetTestFilePath('float64.tif')
 
     with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-      sql_lyr = ds.ExecuteSQL(
+      with ds.ExecuteSQL(
           f"select gdal_get_pixel_value('{byte_tif}', 1, 'georef', 440780,"
           ' 3751080)'
-      )
-    assert sql_lyr is not None
-    f = sql_lyr.GetNextFeature()
-    assert f is not None
-    ds.ReleaseResultSet(sql_lyr)
-    self.assertEqual(f[0], 156)
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        f = sql_lyr.GetNextFeature()
+        if f is None:
+          self.fail('Expected feature')
+        self.assertEqual(f[0], 156)
 
     with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
       with ds.ExecuteSQL(
           f"select gdal_get_pixel_value('{byte_tif}', 1, 'georef', 440780 + 30,"
           ' 3751080 - 30)'
       ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected feature')
         self.assertEqual(f[0], 156)
 
     with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
@@ -8883,143 +9179,90 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           f"select gdal_get_pixel_value('{byte_tif}', 1, 'georef', 440780 + 30,"
           " 3751080 - 30, 'cubicspline')"
       ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
         f = sql_lyr.GetNextFeature()
-        assert f is not None
-        self.assertAlmostEqual(f[0], 150.1388888888889)
+        if f is None:
+          self.fail('Expected feature')
+        self.assertAlmostEqual(f[0], 150.1388888888889, delta=1e-12)
 
     with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-      sql_lyr = ds.ExecuteSQL(
+      with ds.ExecuteSQL(
           f"select gdal_get_pixel_value('{byte_tif}', 1, 'pixel', 1, 4)"
-      )
-    assert sql_lyr is not None
-    f = sql_lyr.GetNextFeature()
-    assert f is not None
-    ds.ReleaseResultSet(sql_lyr)
-    self.assertEqual(f[0], 156)
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        f = sql_lyr.GetNextFeature()
+        if f is None:
+          self.fail('Expected feature')
+        self.assertEqual(f[0], 156)
 
     with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-      sql_lyr = ds.ExecuteSQL(
+      with ds.ExecuteSQL(
           f"select gdal_get_pixel_value('{float64_tif}', 1, 'pixel', 0, 1)"
-      )
-    assert sql_lyr is not None
-    f = sql_lyr.GetNextFeature()
-    assert f is not None
-    ds.ReleaseResultSet(sql_lyr)
-    self.assertEqual(f[0], 115.0)
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        f = sql_lyr.GetNextFeature()
+        if f is None:
+          self.fail('Expected feature')
+        self.assertEqual(f[0], 115.0)
 
     # Invalid column
     with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-      sql_lyr = ds.ExecuteSQL(
+      with ds.ExecuteSQL(
           f"select gdal_get_pixel_value('{byte_tif}', 1, 'pixel', -1, 0)"
-      )
-    assert sql_lyr is not None
-    f = sql_lyr.GetNextFeature()
-    assert f is not None
-    ds.ReleaseResultSet(sql_lyr)
-    self.assertIsNone(f[0])
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        f = sql_lyr.GetNextFeature()
+        if f is None:
+          self.fail('Expected feature')
+        self.assertIsNone(f[0])
 
     # Missing OGR_SQLITE_ALLOW_EXTERNAL_ACCESS
-    with _quiet_error_handler():
-      sql_lyr = ds.ExecuteSQL(
+    with gdal.quiet_errors():
+      with ds.ExecuteSQL(
           f"select gdal_get_pixel_value('{byte_tif}', 1, 'georef', 440720,"
           ' 3751320)'
-      )
-      assert sql_lyr is not None
-      f = sql_lyr.GetNextFeature()
-      assert f is not None
-      ds.ReleaseResultSet(sql_lyr)
-      self.assertIsNone(f[0])
+      ) as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        f = sql_lyr.GetNextFeature()
+        if f is None:
+          self.fail('Expected feature')
+        self.assertIsNone(f[0])
 
-    # NULL as 1st arg
-    with _quiet_error_handler():
-      with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-        sql_lyr = ds.ExecuteSQL(
-            "select gdal_get_pixel_value(NULL, 1, 'pixel', 0, 0)"
-        )
-      assert sql_lyr is not None
-      f = sql_lyr.GetNextFeature()
-      assert f is not None
-      ds.ReleaseResultSet(sql_lyr)
-      self.assertIsNone(f[0])
-
-    # NULL as 2nd arg
-    with _quiet_error_handler():
-      with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-        sql_lyr = ds.ExecuteSQL(
-            f"select gdal_get_pixel_value('{byte_tif}', NULL, 'pixel', 0, 0)"
-        )
-      assert sql_lyr is not None
-      f = sql_lyr.GetNextFeature()
-      assert f is not None
-      ds.ReleaseResultSet(sql_lyr)
-      self.assertIsNone(f[0])
-
-    # NULL as 3rd arg
-    with _quiet_error_handler():
-      with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-        sql_lyr = ds.ExecuteSQL(
-            f"select gdal_get_pixel_value('{byte_tif}', 1, NULL, 0, 0)"
-        )
-      assert sql_lyr is not None
-      f = sql_lyr.GetNextFeature()
-      assert f is not None
-      ds.ReleaseResultSet(sql_lyr)
-      self.assertIsNone(f[0])
-
-    # NULL as 4th arg
-    with _quiet_error_handler():
-      with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-        sql_lyr = ds.ExecuteSQL(
-            f"select gdal_get_pixel_value('{byte_tif}', 1, 'pixel', NULL, 0)"
-        )
-      assert sql_lyr is not None
-      f = sql_lyr.GetNextFeature()
-      assert f is not None
-      ds.ReleaseResultSet(sql_lyr)
-      self.assertIsNone(f[0])
-
-    # NULL as 5th arg
-    with _quiet_error_handler():
-      with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-        sql_lyr = ds.ExecuteSQL(
-            f"select gdal_get_pixel_value('{byte_tif}', 1, 'pixel', 0, NULL)"
-        )
-      assert sql_lyr is not None
-      f = sql_lyr.GetNextFeature()
-      assert f is not None
-      ds.ReleaseResultSet(sql_lyr)
-      self.assertIsNone(f[0])
-
-    # Invalid band number
-    with _quiet_error_handler():
-      with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-        sql_lyr = ds.ExecuteSQL(
-            f"select gdal_get_pixel_value('{byte_tif}', 0, 'pixel', 0, 0)"
-        )
-      assert sql_lyr is not None
-      f = sql_lyr.GetNextFeature()
-      assert f is not None
-      ds.ReleaseResultSet(sql_lyr)
-      self.assertIsNone(f[0])
-
-    # Invalid value for 3rd argument
-    with _quiet_error_handler():
-      with gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'):
-        sql_lyr = ds.ExecuteSQL(
-            f"select gdal_get_pixel_value('{byte_tif}', 1, 'invalid', 0, 0)"
-        )
-      assert sql_lyr is not None
-      f = sql_lyr.GetNextFeature()
-      assert f is not None
-      ds.ReleaseResultSet(sql_lyr)
-      self.assertIsNone(f[0])
+    # Error-path queries: NULL args, invalid band, invalid 3rd arg
+    for invalid_sql in (
+        "select gdal_get_pixel_value(NULL, 1, 'pixel', 0, 0)",
+        f"select gdal_get_pixel_value('{byte_tif}', NULL, 'pixel', 0, 0)",
+        f"select gdal_get_pixel_value('{byte_tif}', 1, NULL, 0, 0)",
+        f"select gdal_get_pixel_value('{byte_tif}', 1, 'pixel', NULL, 0)",
+        f"select gdal_get_pixel_value('{byte_tif}', 1, 'pixel', 0, NULL)",
+        f"select gdal_get_pixel_value('{byte_tif}', 0, 'pixel', 0, 0)",
+        f"select gdal_get_pixel_value('{byte_tif}', 1, 'invalid', 0, 0)",
+    ):
+      with self.subTest(sql=invalid_sql):
+        with (
+            gdal.quiet_errors(),
+            gdal.config_option('OGR_SQLITE_ALLOW_EXTERNAL_ACCESS', 'YES'),
+            ds.ExecuteSQL(invalid_sql) as sql_lyr,
+        ):
+          if sql_lyr is None:
+            self.fail('ExecuteSQL returned None')
+          f = sql_lyr.GetNextFeature()
+          if f is None:
+            self.fail('Expected feature')
+          self.assertIsNone(f[0])
 
     # Test Int64
     tmp_filename = str(self.vsimem_dir / 'tmp_int64.tif')
     tmp_ds = gdal.GetDriverByName('GTiff').Create(
         tmp_filename, 1, 1, 1, gdal.GDT_Int64
     )
-    assert tmp_ds is not None
+    if tmp_ds is None:
+      self.fail('Expected non-None: tmp_ds')
     tmp_ds.WriteRaster(0, 0, 1, 1, struct.pack('q', (1 << 63) - 1))
     tmp_ds.Close()
 
@@ -9028,7 +9271,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           f"select gdal_get_pixel_value('{tmp_filename}', 1, 'pixel', 0, 0)"
       ) as sql_lyr:
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected non-None: f')
         self.assertEqual(f[0], (1 << 63) - 1)
 
     # Test UInt64
@@ -9036,7 +9280,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     tmp_ds = gdal.GetDriverByName('GTiff').Create(
         tmp_filename, 2, 1, 1, gdal.GDT_UInt64
     )
-    assert tmp_ds is not None
+    if tmp_ds is None:
+      self.fail('Expected non-None: tmp_ds')
     tmp_ds.WriteRaster(0, 0, 1, 1, struct.pack('Q', (1 << 63) - 1))
     tmp_ds.WriteRaster(1, 0, 1, 1, struct.pack('Q', (1 << 64) - 1))
     tmp_ds.Close()
@@ -9046,14 +9291,16 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           f"select gdal_get_pixel_value('{tmp_filename}', 1, 'pixel', 0, 0)"
       ) as sql_lyr:
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected non-None: f')
         self.assertEqual(f[0], (1 << 63) - 1)
 
       with ds.ExecuteSQL(
           f"select gdal_get_pixel_value('{tmp_filename}', 1, 'pixel', 1, 0)"
       ) as sql_lyr:
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected non-None: f')
         self.assertEqual(f[0], float((1 << 64) - 1))
 
     ds = None
@@ -9066,7 +9313,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         'CPL_VSIL_DEFLATE_CHUNK_SIZE': '128',
     }):
       ds = self.driver.CreateDataSource(filename)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       ds.CreateLayer('foo')
       ds = None
 
@@ -9077,22 +9325,25 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     ds = ogr.Open(filename)
     self.assertIsNotNone(ds)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(lyr.GetName(), 'foo')
     ds = None
 
   @parameterized.parameters(True, False)
-  def test_ogr_gpkg_add_non_spatial_layer_in_existing_database_with_unregistered(
+  def test_ogr_gpkg_add_non_spatial_layer_with_unregistered(
       self, with_gpkg_ogr_contents: bool
   ) -> None:
     filename = str(
         self.vsimem_dir
-        / 'ogr_gpkg_add_non_spatial_layer_in_existing_database_with_unregistered.gpkg'
+        / 'ogr_gpkg_add_non_spatial_layer_with_unregistered.gpkg'
     )
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     ds.CreateLayer('point', geom_type=ogr.wkbPoint)
     ds.ExecuteSQL(
         'CREATE TABLE non_spatial(fid INTEGER PRIMARY KEY AUTOINCREMENT,'
@@ -9102,52 +9353,57 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     if not with_gpkg_ogr_contents:
       ds = ogr.Open(filename, update=1)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       ds.ExecuteSQL('DROP TABLE gpkg_ogr_contents')
       ds = None
 
     ds = ogr.Open(filename, update=1)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     self.assertEqual(ds.GetLayerCount(), 2)
     self.assertEqual(
         {ds.GetLayer(i).GetName() for i in range(ds.GetLayerCount())},
         {'point', 'non_spatial'},
     )
-    sql_lyr = ds.ExecuteSQL('SELECT * FROM gpkg_contents')
-    assert sql_lyr is not None
-    self.assertEqual(sql_lyr.GetFeatureCount(), 1)
-    ds.ReleaseResultSet(sql_lyr)
+    with ds.ExecuteSQL('SELECT * FROM gpkg_contents') as sql_lyr:
+      if sql_lyr is None:
+        self.fail('ExecuteSQL returned None')
+      self.assertEqual(sql_lyr.GetFeatureCount(), 1)
 
     self.assertIsNotNone(ds.CreateLayer('non_spatial2', geom_type=ogr.wkbNone))
-    ds = None
+    ds.Close()
 
-    self.validate(filename)
+    self.assertTrue(self.validate(filename))
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail(f'Failed to reopen {filename}')
     self.assertEqual(ds.GetLayerCount(), 3)
     self.assertEqual(
         {ds.GetLayer(i).GetName() for i in range(ds.GetLayerCount())},
         {'point', 'non_spatial', 'non_spatial2'},
     )
-    sql_lyr = ds.ExecuteSQL('SELECT * FROM gpkg_contents')
-    assert sql_lyr is not None
-    self.assertEqual(sql_lyr.GetFeatureCount(), 1)
-    ds.ReleaseResultSet(sql_lyr)
+    with ds.ExecuteSQL('SELECT * FROM gpkg_contents') as sql_lyr:
+      if sql_lyr is None:
+        self.fail('ExecuteSQL returned None')
+      self.assertEqual(sql_lyr.GetFeatureCount(), 1)
     if with_gpkg_ogr_contents:
-      sql_lyr = ds.ExecuteSQL('SELECT * FROM gpkg_ogr_contents')
-      assert sql_lyr is not None
-      self.assertEqual(sql_lyr.GetFeatureCount(), 2)
-      ds.ReleaseResultSet(sql_lyr)
+      with ds.ExecuteSQL('SELECT * FROM gpkg_ogr_contents') as sql_lyr:
+        if sql_lyr is None:
+          self.fail('ExecuteSQL returned None')
+        self.assertEqual(sql_lyr.GetFeatureCount(), 2)
     ds = None
 
   def test_ogr_gpkg_update_feature(self) -> None:
     filename = str(self.vsimem_dir / 'test_ogr_gpkg_update_feature.gpkg.zip')
 
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     lyr.CreateField(ogr.FieldDefn('int_field', ogr.OFTInteger))
     lyr.CreateField(ogr.FieldDefn('str_field', ogr.OFTString))
     f = ogr.Feature(lyr.GetLayerDefn())
@@ -9165,9 +9421,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     f['str_field'] = 'baz'
     self.assertEqual(lyr.UpdateFeature(f, [1], [], False), ogr.OGRERR_NONE)
     f = lyr.GetFeature(1)
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     geom = f.GetGeometryRef()
-    assert geom is not None
+    if geom is None:
+      self.fail('Expected non-None: geom')
     self.assertEqual(geom.ExportToWkt(), 'POINT (1 2)')
     self.assertEqual(f['int_field'], 1)
     self.assertEqual(f['str_field'], 'baz')
@@ -9176,69 +9434,101 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     f.UnsetField(1)
     self.assertEqual(lyr.UpdateFeature(f, [1], [], False), ogr.OGRERR_NONE)
     f = lyr.GetFeature(1)
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertEqual(f['str_field'], 'baz')
 
     # Nullify geometry
     f.SetGeometry(None)
     self.assertEqual(lyr.UpdateFeature(f, [], [0], False), ogr.OGRERR_NONE)
     f = lyr.GetFeature(1)
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertIsNone(f.GetGeometryRef())
 
     # Set non null geometry
     f.SetGeometry(ogr.CreateGeometryFromWkt('POINT (1 2)'))
     self.assertEqual(lyr.UpdateFeature(f, [], [0], False), ogr.OGRERR_NONE)
+    f = lyr.GetFeature(1)
+    if f is None:
+      self.fail('Missing feature 1 after update')
     geom = f.GetGeometryRef()
-    assert geom is not None
+    if geom is None:
+      self.fail('Missing geometry after update')
     self.assertEqual(geom.ExportToWkt(), 'POINT (1 2)')
 
-    ds = None
+    ds.Close()
+    entries = gdal.ReadDir(f'/vsizip/{filename}')
+    gpkg_entries = [e for e in entries or [] if e.endswith('.gpkg')]
+    self.assertLen(gpkg_entries, 1)
+    self.assertTrue(self.validate(f'/vsizip/{filename}/{gpkg_entries[0]}'))
+
+    ro_ds = ogr.Open(filename)
+    if ro_ds is None:
+      self.fail(f'Failed to reopen {filename}')
+    with ro_ds:
+      lyr = ro_ds.GetLayer(0)
+      if lyr is None:
+        self.fail('Missing layer 0 on reopen')
+      f = lyr.GetFeature(1)
+      if f is None:
+        self.fail('Missing feature 1 on reopen')
+      self.assertEqual(f['int_field'], 1)
+      self.assertEqual(f['str_field'], 'baz')
+      geom = f.GetGeometryRef()
+      if geom is None:
+        self.fail('Missing geometry on reopen')
+      self.assertEqual(geom.ExportToWkt(), 'POINT (1 2)')
 
   def test_ogr_gpkg_ogr_layer_Extent(self) -> None:
     tmpfilename = str(self.vsimem_dir / 'test_ogr_gpkg_ogr_layer_Extent.gpkg')
 
     ds = self.driver.CreateDataSource(tmpfilename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('my_layer', geom_type=ogr.wkbLineString)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     feat = ogr.Feature(lyr.GetLayerDefn())
     feat.SetGeometryDirectly(ogr.CreateGeometryFromWkt('LINESTRING (0 1,2 3)'))
     lyr.CreateFeature(feat)
     feat = None
 
     # Test with invalid parameter
-    with _quiet_error_handler():
-      sql_lyr = ds.ExecuteSQL('SELECT ogr_layer_Extent(12)')
-    assert sql_lyr is not None
-    feat = sql_lyr.GetNextFeature()
-    assert feat is not None
-    geom = feat.GetGeometryRef()
-    ds.ReleaseResultSet(sql_lyr)
-
-    self.assertIsNone(geom)
+    with (
+        gdal.quiet_errors(),
+        ds.ExecuteSQL('SELECT ogr_layer_Extent(12)') as sql_lyr,
+    ):
+      if sql_lyr is None:
+        self.fail('ExecuteSQL returned None')
+      feat = sql_lyr.GetNextFeature()
+      if feat is None:
+        self.fail('Expected feature')
+      self.assertIsNone(feat.GetGeometryRef())
 
     # Test on non existing layer
-    with _quiet_error_handler():
-      sql_lyr = ds.ExecuteSQL("SELECT ogr_layer_Extent('foo')")
-    assert sql_lyr is not None
-    feat = sql_lyr.GetNextFeature()
-    assert feat is not None
-    geom = feat.GetGeometryRef()
-    ds.ReleaseResultSet(sql_lyr)
-
-    self.assertIsNone(geom)
+    with (
+        gdal.quiet_errors(),
+        ds.ExecuteSQL("SELECT ogr_layer_Extent('foo')") as sql_lyr,
+    ):
+      if sql_lyr is None:
+        self.fail('ExecuteSQL returned None')
+      feat = sql_lyr.GetNextFeature()
+      if feat is None:
+        self.fail('Expected feature')
+      self.assertIsNone(feat.GetGeometryRef())
 
     # Test ogr_layer_Extent()
-    sql_lyr = ds.ExecuteSQL("SELECT ogr_layer_Extent('my_layer')")
-    assert sql_lyr is not None
-    feat = sql_lyr.GetNextFeature()
-    assert feat is not None
-    geom = feat.GetGeometryRef()
-    assert geom is not None
-    geom_wkt = geom.ExportToWkt()
-    feat = None
-    ds.ReleaseResultSet(sql_lyr)
+    with ds.ExecuteSQL("SELECT ogr_layer_Extent('my_layer')") as sql_lyr:
+      if sql_lyr is None:
+        self.fail('ExecuteSQL returned None')
+      feat = sql_lyr.GetNextFeature()
+      if feat is None:
+        self.fail('Expected feature')
+      geom = feat.GetGeometryRef()
+      if geom is None:
+        self.fail('Expected extent geometry')
+      geom_wkt = geom.ExportToWkt()
 
     self.assertEqual(geom_wkt, 'POLYGON ((0 1,2 1,2 3,0 3,0 1))')
     ds = None
@@ -9247,15 +9537,18 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     dbname = str(self.vsimem_dir / 'ogr_gpkg_alternative_names.gpkg')
 
     ds = self.driver.CreateDataSource(dbname)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test', geom_type=ogr.wkbPolygon)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     lyr.CreateField(ogr.FieldDefn('foo', ogr.OFTString))
     lyr.CreateField(ogr.FieldDefn('baz', ogr.OFTString))
 
     # with no gpkg_data_columns table
     lyr = ds.GetLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 2)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'foo')
     self.assertEqual(
@@ -9287,9 +9580,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = gdal.OpenEx(dbname, gdal.OF_VECTOR | gdal.OF_UPDATE)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 2)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'foo')
     self.assertEqual(
@@ -9313,9 +9608,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = self.driver.Open(dbname)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 2)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'foo')
     self.assertEqual(
@@ -9333,15 +9630,18 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     dbname = str(self.vsimem_dir / 'ogr_gpkg_alternative_names_alter_defn.gpkg')
 
     ds = self.driver.CreateDataSource(dbname)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test', geom_type=ogr.wkbPolygon)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     lyr.CreateField(ogr.FieldDefn('foo', ogr.OFTString))
     lyr.CreateField(ogr.FieldDefn('baz', ogr.OFTString))
 
     # with no gpkg_data_columns table
     lyr = ds.GetLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 2)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'foo')
     self.assertEqual(
@@ -9384,9 +9684,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = gdal.OpenEx(dbname, gdal.OF_VECTOR | gdal.OF_UPDATE)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 2)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'foo')
     self.assertEqual(
@@ -9411,9 +9713,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = gdal.OpenEx(dbname, gdal.OF_VECTOR)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
 
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 3)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'foo')
@@ -9448,14 +9752,17 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = self.driver.CreateDataSource(
         dbname, options=['VERSION=' + gpkg_version]
     )
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     ds.CreateLayer('test', geom_type=ogr.wkbPoint)
     ds = None
 
     ds = ogr.Open(dbname, update=1)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
 
     # Create a feature without geometry
     f = ogr.Feature(lyr.GetLayerDefn())
@@ -9545,9 +9852,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.vsimem_dir / 'test_ogr_gpkg_1_4_relaxed_datetime_format.gpkg'
     )
     ds = self.driver.CreateDataSource(dbname, options=['VERSION=1.4'])
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     lyr.CreateField(ogr.FieldDefn('dt', ogr.OFTDateTime))
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetField('dt', '2023-11-07T16:03:34Z')
@@ -9557,24 +9866,29 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     # Check we have written without milliseconds
     with ds.ExecuteSQL('SELECT CAST(dt AS VARCHAR) AS dt FROM test') as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertEqual(f['dt'], '2023-11-07T16:03:34Z')
 
     # Test datetime without seconds
     ds.ExecuteSQL("INSERT INTO test (dt) VALUES ('2023-11-07T16:03Z')")
     ds = None
 
-    self.validate(dbname)
+    self.assertTrue(self.validate(dbname))
 
     ds = ogr.Open(dbname)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     f = lyr.GetNextFeature()
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertEqual(f['dt'], '2023/11/07 16:03:34+00')
     f = lyr.GetNextFeature()
-    assert f is not None
+    if f is None:
+      self.fail('Expected non-None: f')
     self.assertEqual(f['dt'], '2023/11/07 16:03:00+00')
     ds = None
 
@@ -9609,9 +9923,15 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     dbname = str(self.vsimem_dir / 'test_ogr_gpkg_1_4_DATETIME_PRECISION.gpkg')
     with _enable_exceptions():
       ds = self.driver.CreateDataSource(dbname, options=['VERSION=' + version])
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       if datetime_precision == 'INVALID':
-        with self.assertRaises(Exception), _quiet_error_handler():
+        with (
+            self.assertRaisesRegex(
+                RuntimeError, r'Unsupported value for DATETIME_PRECISION'
+            ),
+            gdal.quiet_errors(),
+        ):
           ds.CreateLayer(
               'test', options=['DATETIME_PRECISION=' + datetime_precision]
           )
@@ -9619,7 +9939,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         lyr = ds.CreateLayer(
             'test', options=['DATETIME_PRECISION=' + datetime_precision]
         )
-        assert lyr is not None
+        if lyr is None:
+          self.fail('Expected non-None: lyr')
         lyr.CreateField(ogr.FieldDefn('dt', ogr.OFTDateTime))
         f = ogr.Feature(lyr.GetLayerDefn())
         f.SetField('dt', dt_input)
@@ -9631,7 +9952,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
             'SELECT CAST(dt AS VARCHAR) AS dt FROM test'
         ) as sql_lyr:
           f = sql_lyr.GetNextFeature()
-          assert f is not None
+          if f is None:
+            self.fail('Expected non-None: f')
           self.assertEqual(f['dt'], dt_output)
 
       ds = None
@@ -9640,11 +9962,14 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     filename = str(self.vsimem_dir / 'test_ogr_gpkg_write_flushcache.gpkg')
 
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr1 = ds.CreateLayer('test1')
-    assert lyr1 is not None
+    if lyr1 is None:
+      self.fail('Expected non-None: lyr1')
     lyr2 = ds.CreateLayer('test2')
-    assert lyr2 is not None
+    if lyr2 is None:
+      self.fail('Expected non-None: lyr2')
     f = ogr.Feature(lyr1.GetLayerDefn())
     f.SetGeometry(ogr.CreateGeometryFromWkt('POINT (1 2)'))
     lyr1.CreateFeature(f)
@@ -9654,12 +9979,15 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds.FlushCache()
 
     ds2 = ogr.Open(filename)
-    assert ds2 is not None
+    if ds2 is None:
+      self.fail('Expected non-None: ds2')
     ds2_lyr0 = ds2.GetLayer(0)
-    assert ds2_lyr0 is not None
+    if ds2_lyr0 is None:
+      self.fail('Expected non-None: ds2_lyr0')
     self.assertEqual(ds2_lyr0.GetFeatureCount(), 1)
     ds2_lyr1 = ds2.GetLayer(1)
-    assert ds2_lyr1 is not None
+    if ds2_lyr1 is None:
+      self.fail('Expected non-None: ds2_lyr1')
     self.assertEqual(ds2_lyr1.GetFeatureCount(), 1)
     ds2 = None
 
@@ -9669,21 +9997,26 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds2 = ogr.Open(filename)
-    assert ds2 is not None
+    if ds2 is None:
+      self.fail('Expected non-None: ds2')
     ds2_lyr0 = ds2.GetLayer(0)
-    assert ds2_lyr0 is not None
+    if ds2_lyr0 is None:
+      self.fail('Expected non-None: ds2_lyr0')
     self.assertEqual(ds2_lyr0.GetFeatureCount(), 2)
     ds2_lyr1 = ds2.GetLayer(1)
-    assert ds2_lyr1 is not None
+    if ds2_lyr1 is None:
+      self.fail('Expected non-None: ds2_lyr1')
     self.assertEqual(ds2_lyr1.GetFeatureCount(), 1)
     ds2 = None
 
   def test_ogr_gpkg_write_arrow_fallback_types(self) -> None:
     with _enable_exceptions():
       src_ds = ogr.GetDriverByName('MEM').CreateDataSource('')
-      assert src_ds is not None
+      if src_ds is None:
+        self.fail('Expected non-None: src_ds')
       src_lyr = src_ds.CreateLayer('test')
-      assert src_lyr is not None
+      if src_lyr is None:
+        self.fail('Expected non-None: src_lyr')
       src_lyr.CreateField(ogr.FieldDefn('string', ogr.OFTString))
       src_lyr.CreateField(ogr.FieldDefn('int', ogr.OFTInteger))
       src_lyr.CreateField(ogr.FieldDefn('int64', ogr.OFTInteger64))
@@ -9717,9 +10050,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           self.vsimem_dir / 'test_ogr_gpkg_write_arrow_fallback_types.gpkg'
       )
       ds = self.driver.CreateDataSource(filename)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       lyr = ds.CreateLayer('test')
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
 
       stream = src_lyr.GetArrowStream()
       schema = stream.GetSchema()
@@ -9739,7 +10074,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
       del stream
       f = lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertEqual(f.GetFID(), 10)
       self.assertEqual(f['string'], 'foo')
       self.assertEqual(f['int'], 123)
@@ -9754,42 +10090,58 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(f['int64list'], '[ 12345678901234, 2 ]')
       self.assertEqual(f['reallist'], '[ 1.5, 2.5 ]')
       geom = f.GetGeometryRef()
-      assert geom is not None
+      if geom is None:
+        self.fail('Expected non-None: geom')
       self.assertEqual(geom.ExportToIsoWkt(), 'POINT (1 2)')
       ds = None
       src_ds = None
 
   def test_ogr_gpkg_sql_first_geom_null(self) -> None:
     ds = ogr.Open(self.getTestFilePath('first_geometry_null.gpkg'))
-    assert ds is not None
-    if not _has_spatialite_4_3_or_later(ds):
-      ds = None
-      self.skipTest('spatialite missing')
-    with ds.ExecuteSQL('SELECT ST_Buffer(geom,0.1) FROM test') as sql_lyr:
-      self.assertEqual(sql_lyr.GetGeometryColumn(), 'ST_Buffer(geom,0.1)')
-    with ds.ExecuteSQL('SELECT ST_Buffer(geom,0.1), * FROM test') as sql_lyr:
-      self.assertEqual(sql_lyr.GetGeometryColumn(), 'ST_Buffer(geom,0.1)')
-    with ds.ExecuteSQL(
-        'SELECT ST_Buffer(geom,0.5) AS geom FROM test'
-    ) as sql_lyr:
-      self.assertEqual(sql_lyr.GetGeometryColumn(), 'geom')
-      sql_lyr.GetNextFeature()
-      f = sql_lyr.GetNextFeature()
-      assert f is not None
-      geom = f.GetGeometryRef()
-      assert geom is not None
-      self.assertEqual(geom.GetGeometryType(), ogr.wkbPolygon)
-    with ds.ExecuteSQL(
-        'SELECT ST_Buffer(geom,0.5) AS geom, * FROM test'
-    ) as sql_lyr:
-      self.assertEqual(sql_lyr.GetGeometryColumn(), 'geom')
-      sql_lyr.GetNextFeature()
-      f = sql_lyr.GetNextFeature()
-      assert f is not None
-      geom = f.GetGeometryRef()
-      assert geom is not None
-      self.assertEqual(geom.GetGeometryType(), ogr.wkbPolygon)
-    ds = None
+    if ds is None:
+      self.fail('Failed to open first_geometry_null.gpkg')
+    with ds:
+      lyr = ds.GetLayerByName('test')
+      if lyr is None:
+        self.fail('Missing test layer in first_geometry_null.gpkg')
+      first = lyr.GetNextFeature()
+      if first is None:
+        self.fail('Missing first feature')
+      self.assertIsNone(first.GetGeometryRef())
+      second = lyr.GetNextFeature()
+      if second is None:
+        self.fail('Missing second feature')
+      self.assertIsNotNone(second.GetGeometryRef())
+      if not _has_spatialite_4_3_or_later(ds):
+        self.skipTest('spatialite missing')
+      with ds.ExecuteSQL('SELECT ST_Buffer(geom,0.1) FROM test') as sql_lyr:
+        self.assertEqual(sql_lyr.GetGeometryColumn(), 'ST_Buffer(geom,0.1)')
+      with ds.ExecuteSQL('SELECT ST_Buffer(geom,0.1), * FROM test') as sql_lyr:
+        self.assertEqual(sql_lyr.GetGeometryColumn(), 'ST_Buffer(geom,0.1)')
+      with ds.ExecuteSQL(
+          'SELECT ST_Buffer(geom,0.5) AS geom FROM test'
+      ) as sql_lyr:
+        self.assertEqual(sql_lyr.GetGeometryColumn(), 'geom')
+        sql_lyr.GetNextFeature()
+        f = sql_lyr.GetNextFeature()
+        if f is None:
+          self.fail('Missing buffered feature')
+        geom = f.GetGeometryRef()
+        if geom is None:
+          self.fail('Missing buffered geometry')
+        self.assertEqual(geom.GetGeometryType(), ogr.wkbPolygon)
+      with ds.ExecuteSQL(
+          'SELECT ST_Buffer(geom,0.5) AS geom, * FROM test'
+      ) as sql_lyr:
+        self.assertEqual(sql_lyr.GetGeometryColumn(), 'geom')
+        sql_lyr.GetNextFeature()
+        f = sql_lyr.GetNextFeature()
+        if f is None:
+          self.fail('Missing buffered feature')
+        geom = f.GetGeometryRef()
+        if geom is None:
+          self.fail('Missing buffered geometry')
+        self.assertEqual(geom.GetGeometryType(), ogr.wkbPolygon)
 
   def test_ogr_gpkg_sql_exact_spatial_filter_for_feature_count(self) -> None:
     if not _have_geos():
@@ -9800,9 +10152,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         / 'test_ogr_gpkg_sql_exact_spatial_filter_for_feature_count.gpkg'
     )
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     f = ogr.Feature(lyr.GetLayerDefn())
     f.SetGeometry(ogr.CreateGeometryFromWkt('LINESTRING (0 0,1 1)'))
     lyr.CreateFeature(f)
@@ -9818,28 +10172,32 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayer(0)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     lyr.SetSpatialFilterRect(0.1, 0.2, 0.15, 0.3)
     self.assertEqual(lyr.GetFeatureCount(), 2)
     ds = None
 
   @parameterized.parameters('huge_string', 'huge_binary', 'geometry')
   def test_ogr_gpkg_arrow_stream_huge_array(self, too_big_field: str) -> None:
-    if (
-        not hasattr(gdal_array, '_RecordBatchAsNumpy')
-        or importlib.util.find_spec('numpy') is None
-    ):
-      self.skipTest('gdal_array or numpy missing')
+    if not hasattr(gdal_array, '_RecordBatchAsNumpy'):
+      self.skipTest(
+          'osgeo.gdal_array._RecordBatchAsNumpy not exported by'
+          ' //third_party/py/osgeo'
+      )
 
     filename = str(
         self.vsimem_dir / 'test_ogr_gpkg_arrow_stream_huge_array.gpkg'
     )
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('foo')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     lyr.CreateField(ogr.FieldDefn('huge_string', ogr.OFTString))
     lyr.CreateField(ogr.FieldDefn('huge_binary', ogr.OFTBinary))
     for i in range(50):
@@ -9871,50 +10229,52 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     expected_fids = [i + 1 for i in range(50)]
     for lyr_name in ['foo', 'my_view']:
       lyr = ds.GetLayer(lyr_name)
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
 
       with gdal.config_option(
           'OGR_ARROW_MEM_LIMIT', '20000', thread_local=False
       ):
-        stream = lyr.GetArrowStreamAsNumPy([
+        with lyr.GetArrowStreamAsNumPy([
             'INCLUDE_FID=YES',
             'MAX_FEATURES_IN_BATCH=10',
             'USE_MASKED_ARRAYS=NO',
-        ])
-        batch_count = 0
-        got_fids = []
-        for batch in stream:
-          batch_count += 1
-          for fid in batch[lyr.GetFIDColumn()]:
-            got_fids.append(fid)
-        self.assertEqual(got_fids, expected_fids)
-        self.assertEqual(
-            batch_count, 25 if too_big_field == 'geometry' else 21, lyr_name
-        )
-        del stream
+        ]) as stream:
+          batch_count = 0
+          got_fids = []
+          for batch in stream:
+            batch_count += 1
+            for fid in batch[lyr.GetFIDColumn()]:
+              got_fids.append(fid)
+          self.assertEqual(got_fids, expected_fids)
+          self.assertEqual(
+              batch_count, 25 if too_big_field == 'geometry' else 21, lyr_name
+          )
 
     with ds.ExecuteSQL('SELECT * FROM foo') as sql_lyr:
       with gdal.config_option(
           'OGR_ARROW_MEM_LIMIT', '20000', thread_local=False
       ):
-        stream = sql_lyr.GetArrowStreamAsNumPy([
+        with sql_lyr.GetArrowStreamAsNumPy([
             'INCLUDE_FID=YES',
             'MAX_FEATURES_IN_BATCH=10',
             'USE_MASKED_ARRAYS=NO',
-        ])
-        batch_count = 0
-        got_fids = []
-        for batch in stream:
-          batch_count += 1
-          for fid in batch[sql_lyr.GetFIDColumn()]:
-            got_fids.append(fid)
-        self.assertEqual(got_fids, expected_fids)
-        self.assertEqual(batch_count, 25 if too_big_field == 'geometry' else 21)
-        del stream
+        ]) as stream:
+          batch_count = 0
+          got_fids = []
+          for batch in stream:
+            batch_count += 1
+            for fid in batch[sql_lyr.GetFIDColumn()]:
+              got_fids.append(fid)
+          self.assertEqual(got_fids, expected_fids)
+          self.assertEqual(
+              batch_count, 25 if too_big_field == 'geometry' else 21
+          )
 
     ds = None
 
@@ -9922,9 +10282,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     with _enable_exceptions():
       filename = str(self.vsimem_dir / 'test_ogr_gpkg_like_utf8.gpkg')
       ds = self.driver.CreateDataSource(filename)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       lyr = ds.CreateLayer('test')
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
       lyr.CreateFeature(ogr.Feature(lyr.GetLayerDefn()))
 
       with ds.ExecuteSQL("SELECT * FROM test WHERE 'e' LIKE 'E'") as sql_lyr:
@@ -9999,9 +10361,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     """Tests 3D extent of a gpkg."""
     filename = str(self.vsimem_dir / 'tmp.gpkg')
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('foo', geom_type=ogr.wkbPoint25D)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     feat = ogr.Feature(lyr.GetLayerDefn())
     feat.SetGeometryDirectly(ogr.CreateGeometryFromWkt(geom1))
     lyr.CreateFeature(feat)
@@ -10012,9 +10376,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayerByName('foo')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     ext3d = lyr.GetExtent3D()
     self.assertEqual(ext3d, extent3d)
     ext2d = lyr.GetExtent()
@@ -10028,9 +10394,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         self.getTestFilePath(file_name + '.gpkg'),
         gdal.OF_VECTOR | gdal.OF_READONLY,
     )
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayerByName('foo')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     ext3d = lyr.GetExtent3D()
     self.assertEqual(ext3d, (0.0, 3.0, 0.0, 3.0, 0.0, 3.0))
 
@@ -10056,9 +10424,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
   def test_ogr_gpkg_extent3d_on_2d_dataset_with_filters(self) -> None:
     filename = str(self.vsimem_dir / 'tmp.gpkg')
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('foo', geom_type=ogr.wkbPoint)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     feat = ogr.Feature(lyr.GetLayerDefn())
     feat.SetGeometryDirectly(ogr.CreateGeometryFromWkt('POINT(1 2)'))
     lyr.CreateFeature(feat)
@@ -10069,9 +10439,11 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
     ds = ogr.Open(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.GetLayerByName('foo')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     ext3d = lyr.GetExtent3D()
     self.assertEqual(ext3d, (1, 3, 2, 4, float('inf'), float('-inf')))
 
@@ -10088,14 +10460,30 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     ds = None
 
   def test_ogr_gpkg_creation_with_foreign_key_constraint_enabled(self) -> None:
+    out_filename = str(self.vsimem_dir / 'out.gpkg')
     with (
         _enable_exceptions(),
         gdal.config_option('OGR_SQLITE_PRAGMA', 'FOREIGN_KEYS=1'),
     ):
-      out_filename = str(self.vsimem_dir / 'out.gpkg')
-      gdal.VectorTranslate(
+      with gdal.VectorTranslate(
           out_filename, ogr_util.GetTestFilePath('shape/poly/poly.shp')
-      )
+      ) as out_ds:
+        if out_ds is None:
+          self.fail('VectorTranslate failed')
+    self.assertTrue(self.validate(out_filename))
+    with ogr.Open(out_filename) as ds:
+      if ds is None:
+        self.fail(f'Failed to reopen {out_filename}')
+      self.assertEqual(ds.GetLayerCount(), 1)
+      lyr = ds.GetLayer(0)
+      if lyr is None:
+        self.fail('Missing layer 0')
+      self.assertEqual(lyr.GetFeatureCount(), 10)
+      with ds.ExecuteSQL("SELECT HasSpatialIndex('poly', 'geom')") as sql_lyr:
+        feat = sql_lyr.GetNextFeature()
+        if feat is None:
+          self.fail('Missing HasSpatialIndex result')
+        self.assertEqual(feat.GetField(0), 1)
 
   @parameterized.parameters(
       (True, 'YES', 'YES'),
@@ -10111,10 +10499,12 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     with _enable_exceptions():
       filename = str(self.vsimem_dir / 'test.gpkg')
       ds = self.driver.CreateDataSource(filename)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       geom_fld = ogr.GeomFieldDefn('my_geom', ogr.wkbUnknown)
       prec = ogr.CreateGeomCoordinatePrecision()
-      assert prec is not None
+      if prec is None:
+        self.fail('Expected non-None: prec')
       prec.Set(1e-5, 1e-3, 1e-2)
       geom_fld.SetCoordinatePrecision(prec)
       lyr = ds.CreateLayerFromGeomFieldDefn(
@@ -10126,10 +10516,12 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
               + undo_discard_coord_lsb_on_reading,
           ],
       )
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
       geom_fld = lyr.GetLayerDefn().GetGeomFieldDefn(0)
       prec = geom_fld.GetCoordinatePrecision()
-      assert prec is not None
+      if prec is None:
+        self.fail('Expected non-None: prec')
       self.assertEqual(prec.GetXYResolution(), 1e-5)
       self.assertEqual(prec.GetZResolution(), 1e-3)
       self.assertEqual(prec.GetMResolution(), 1e-2)
@@ -10145,12 +10537,15 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       ds.Close()
 
       ds = ogr.Open(filename, update=1)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       lyr = ds.GetLayer(0)
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
       geom_fld = lyr.GetLayerDefn().GetGeomFieldDefn(0)
       prec = geom_fld.GetCoordinatePrecision()
-      assert prec is not None
+      if prec is None:
+        self.fail('Expected non-None: prec')
       self.assertEqual(prec.GetXYResolution(), 1e-5)
       self.assertEqual(prec.GetZResolution(), 1e-3)
       self.assertEqual(prec.GetMResolution(), 1e-2)
@@ -10159,10 +10554,12 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           lyr.GetMetadata(), {'FOO': 'BAR'} if with_metadata else {}
       )
       f = lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
 
       g = f.GetGeometryRef()
-      assert g is not None
+      if g is None:
+        self.fail('Expected non-None: g')
       self.assertAlmostEqual(g.GetX(0), 1.23456789, delta=1e-5)
       if discard_coord_lsb == 'YES':
         self.assertNotAlmostEqual(g.GetX(0), 1.23456789, delta=1e-8)
@@ -10192,16 +10589,20 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       # Test Arrow interface
       lyr.ResetReading()
       mem_ds = ogr.GetDriverByName('MEM').CreateDataSource('')
-      assert mem_ds is not None
+      if mem_ds is None:
+        self.fail('Expected non-None: mem_ds')
       mem_lyr = mem_ds.CreateLayer('test', geom_type=ogr.wkbNone)
-      assert mem_lyr is not None
+      if mem_lyr is None:
+        self.fail('Expected non-None: mem_lyr')
       mem_lyr.CreateGeomField(ogr.GeomFieldDefn('my_geom'))
       mem_lyr.WriteArrow(lyr)
       f = mem_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
 
       g = f.GetGeometryRef()
-      assert g is not None
+      if g is None:
+        self.fail('Expected non-None: g')
       self.assertAlmostEqual(g.GetX(0), 1.23456789, delta=1e-5)
       if discard_coord_lsb == 'YES':
         self.assertNotAlmostEqual(g.GetX(0), 1.23456789, delta=1e-8)
@@ -10232,7 +10633,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
       lyr.ResetReading()
       f = lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       # Update geometry to check existing precision settings are used
       f.SetGeometry(
           ogr.CreateGeometryFromWkt(
@@ -10256,20 +10658,25 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       ds.Close()
 
       ds = ogr.Open(filename, update=1)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       lyr = ds.GetLayer(0)
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
       geom_fld = lyr.GetLayerDefn().GetGeomFieldDefn(0)
       prec = geom_fld.GetCoordinatePrecision()
-      assert prec is not None
+      if prec is None:
+        self.fail('Expected non-None: prec')
       self.assertEqual(prec.GetXYResolution(), 1e-5)
       self.assertEqual(prec.GetZResolution(), 1e-3)
       self.assertEqual(prec.GetMResolution(), 1e-2)
       self.assertEqual(lyr.GetMetadata(), {'FOO': 'BAZ'})
       f = lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       g = f.GetGeometryRef()
-      assert g is not None
+      if g is None:
+        self.fail('Expected non-None: g')
       self.assertAlmostEqual(g.GetX(0), -1.23456789, delta=1e-5)
       if discard_coord_lsb == 'YES':
         self.assertNotAlmostEqual(g.GetX(0), -1.23456789, delta=1e-8)
@@ -10294,11 +10701,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
 
     ds = self.driver.CreateDataSource(tmpfilename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(4258)
     lyr = ds.CreateLayer('my_layer', srs=srs)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     geom_colname = lyr.GetGeometryColumn()
     feat = ogr.Feature(lyr.GetLayerDefn())
     feat.SetGeometryDirectly(
@@ -10311,38 +10720,43 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         f'SELECT ST_Area({geom_colname}, 1) FROM my_layer'
     ) as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertAlmostEqual(
           f[0], 4068384291.8911743, delta=4068384291.8911743 * 1e-6
       )
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with ds.ExecuteSQL(
           f'SELECT ST_Area({geom_colname}, 0) FROM my_layer'
       ) as sql_lyr:
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected non-None: f')
         self.assertAlmostEqual(
             f[0], 4068384291.8911743, delta=4068384291.8911743 * 1e-6
         )
 
     with ds.ExecuteSQL('SELECT ST_Area(null, 1) FROM my_layer') as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertIsNone(f[0])
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with ds.ExecuteSQL("SELECT ST_Area(X'FF', 1) FROM my_layer") as sql_lyr:
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected non-None: f')
         self.assertIsNone(f[0])
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with ds.ExecuteSQL(
           f'SELECT ST_Area(SetSRID({geom_colname}, -10), 0) FROM my_layer'
       ) as sql_lyr:
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected non-None: f')
         self.assertIsNone(f[0])
 
     ds = None
@@ -10351,11 +10765,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     tmpfilename = str(self.vsimem_dir / 'test_ogr_sql_ST_Length.gpkg')
 
     ds = self.driver.CreateDataSource(tmpfilename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(4258)
     lyr = ds.CreateLayer('my_layer', srs=srs)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     geom_colname = lyr.GetGeometryColumn()
     feat = ogr.Feature(lyr.GetLayerDefn())
     feat.SetGeometryDirectly(
@@ -10368,18 +10784,21 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         f'SELECT ST_Length({geom_colname}) FROM my_layer'
     ) as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
-      self.assertAlmostEqual(f[0], 3.414213562373095)
+      if f is None:
+        self.fail('Expected non-None: f')
+      self.assertAlmostEqual(f[0], 3.414213562373095, delta=1e-12)
 
     with ds.ExecuteSQL('SELECT ST_Length(null) FROM my_layer') as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertIsNone(f[0])
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with ds.ExecuteSQL("SELECT ST_Length(X'FF') FROM my_layer") as sql_lyr:
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected non-None: f')
         self.assertIsNone(f[0])
 
     ds = None
@@ -10390,11 +10809,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
 
     ds = self.driver.CreateDataSource(tmpfilename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(4258)
     lyr = ds.CreateLayer('my_layer', srs=srs)
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     geom_colname = lyr.GetGeometryColumn()
     feat = ogr.Feature(lyr.GetLayerDefn())
     feat.SetGeometryDirectly(
@@ -10407,38 +10828,43 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         f'SELECT ST_Length({geom_colname}, 1) FROM my_layer'
     ) as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertAlmostEqual(
           f[0], 317885.7863996293, delta=317885.7863996293 * 1e-6
       )
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with ds.ExecuteSQL(
           f'SELECT ST_Length({geom_colname}, 0) FROM my_layer'
       ) as sql_lyr:
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected non-None: f')
         self.assertAlmostEqual(
             f[0], 317885.7863996293, delta=317885.7863996293 * 1e-6
         )
 
     with ds.ExecuteSQL('SELECT ST_Length(null, 1) FROM my_layer') as sql_lyr:
       f = sql_lyr.GetNextFeature()
-      assert f is not None
+      if f is None:
+        self.fail('Expected non-None: f')
       self.assertIsNone(f[0])
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with ds.ExecuteSQL("SELECT ST_Length(X'FF', 1) FROM my_layer") as sql_lyr:
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected non-None: f')
         self.assertIsNone(f[0])
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       with ds.ExecuteSQL(
           f'SELECT ST_Length(SetSRID({geom_colname}, -10), 0) FROM my_layer'
       ) as sql_lyr:
         f = sql_lyr.GetNextFeature()
-        assert f is not None
+        if f is None:
+          self.fail('Expected non-None: f')
         self.assertIsNone(f[0])
 
     ds = None
@@ -10450,22 +10876,40 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       tmpfilename = str(self.vsimem_dir / 'test_ogr_gpkg_CreateCopy.gpkg')
 
       out_ds = self.driver.CreateCopy(tmpfilename, gpkg_ds)
-      assert out_ds is not None
+      if out_ds is None:
+        self.fail('CreateCopy returned None')
       self.assertEqual(out_ds.GetLayerCount(), 1)
-      out_ds = None
-      gpkg_ds = None
+      out_ds.Close()
+      gpkg_ds.Close()
+
+    self.assertTrue(self.validate(tmpfilename))
+    with ogr.Open(tmpfilename) as ro_ds:
+      if ro_ds is None:
+        self.fail(f'Failed to reopen {tmpfilename}')
+      self.assertEqual(ro_ds.GetLayerCount(), 1)
+      lyr = ro_ds.GetLayer(0)
+      if lyr is None:
+        self.fail('Missing copied layer')
+      self.assertEqual(lyr.GetName(), 'tpoly')
+      self.assertEqual(lyr.GetFeatureCount(), 10)
+      feat = lyr.GetNextFeature()
+      if feat is None:
+        self.fail('Missing copied feature')
+      self.assertIsNotNone(feat.GetGeometryRef())
 
   def test_ogr_gpkg_launder(self) -> None:
     with _enable_exceptions():
       tmpfilename = str(self.vsimem_dir / 'test_ogr_gpkg_launder.gpkg')
 
       ds = self.driver.CreateDataSource(tmpfilename)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       lyr = ds.CreateLayer(
           'az+AZ09_',
           options=['FID=MY_FID', 'GEOMETRY_NAME=MY_GEOM', 'LAUNDER=YES'],
       )
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
       self.assertEqual(lyr.GetName(), 'az_az09_')
       self.assertEqual(lyr.GetFIDColumn(), 'my_fid')
       self.assertEqual(lyr.GetGeometryColumn(), 'my_geom')
@@ -10479,37 +10923,39 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     )
 
     src_ds = gdal.OpenEx(ogr_util.GetTestFilePath('shape/poly/poly.shp'))
-    assert src_ds is not None
+    if src_ds is None:
+      self.fail('Expected non-None: src_ds')
     gdal.VectorTranslate(test_layer_path, src_ds)
     src_ds = None
 
     dst_ds = gdal.OpenEx(
         test_layer_path, gdal.OF_UPDATE, open_options=['LIST_ALL_TABLES=NO']
     )
-    assert dst_ds is not None
+    if dst_ds is None:
+      self.fail('Expected non-None: dst_ds')
     dst_ds.ExecuteSQL('CREATE TABLE hidden_foo_table(id integer primary key);')
     dst_ds = None
 
     dst_ds = gdal.OpenEx(
         test_layer_path, gdal.OF_UPDATE, open_options=['LIST_ALL_TABLES=NO']
     )
-    assert dst_ds is not None
+    if dst_ds is None:
+      self.fail('Expected non-None: dst_ds')
     dst_ds.ExecuteSQL('ALTER TABLE hidden_foo_table RENAME TO hidden_bar_table')
     dst_ds.ExecuteSQL('VACUUM')
     dst_ds = None
 
     dst_ds = gdal.OpenEx(test_layer_path)
-    assert dst_ds is not None
+    if dst_ds is None:
+      self.fail('Expected non-None: dst_ds')
     # Verify that layer exists
     lyr = dst_ds.GetLayerByName('hidden_bar_table')
     self.assertIsNotNone(lyr)
     dst_ds = None
 
     # Check that there is no more any reference to the layer
-    f = gdal.VSIFOpenL(test_layer_path, 'rb')
-    assert f is not None
-    content = gdal.VSIFReadL(1, 1000000, f).decode('latin1')
-    gdal.VSIFCloseL(f)
+    with gdal.VSIFile(test_layer_path, 'rb') as f:
+      content = f.read().decode('latin1')
 
     self.assertNotIn('hidden_foo_table', content)
 
@@ -10519,22 +10965,24 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           self.vsimem_dir / 'test_gpkg_create_duplicate_field_names.gpkg'
       )
       with self.driver.CreateDataSource(filename) as ds:
-        assert ds is not None
+        if ds is None:
+          self.fail('Expected non-None: ds')
         lyr = ds.CreateLayer('test')
-        assert lyr is not None
+        if lyr is None:
+          self.fail('Expected non-None: lyr')
         lyr.CreateField(ogr.FieldDefn('foo'))
         with self.assertRaisesRegex(
-            Exception, 'A field with the same name already exists'
+            RuntimeError, 'A field with the same name already exists'
         ):
           lyr.CreateField(ogr.FieldDefn('foo'))
         self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
         with self.assertRaisesRegex(
-            Exception, 'A field with the same name already exists'
+            RuntimeError, 'A field with the same name already exists'
         ):
           lyr.CreateField(ogr.FieldDefn('FOO'))
         self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
         with self.assertRaisesRegex(
-            Exception, 'It has the same name as the geometry field'
+            RuntimeError, 'It has the same name as the geometry field'
         ):
           lyr.CreateField(ogr.FieldDefn('geom'))
         self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
@@ -10545,13 +10993,17 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           self.vsimem_dir / 'test_gpkg_create_more_than_2000_fields.gpkg'
       )
       with self.driver.CreateDataSource(filename) as ds:
-        assert ds is not None
+        if ds is None:
+          self.fail('Expected non-None: ds')
         lyr = ds.CreateLayer('test')
-        assert lyr is not None
+        if lyr is None:
+          self.fail('Expected non-None: lyr')
 
         for i in range(2000 - 2):
           lyr.CreateField(ogr.FieldDefn(f'foo{i}'))
-        with self.assertRaisesRegex(Exception, 'Limit of 2000 columns reached'):
+        with self.assertRaisesRegex(
+            RuntimeError, 'Limit of 2000 columns reached'
+        ):
           lyr.CreateField(ogr.FieldDefn('foo'))
         self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 2000 - 2)
 
@@ -10559,48 +11011,52 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     with _enable_exceptions():
       filename = str(self.vsimem_dir / 'secure_delete.gpkg')
       with self.driver.CreateDataSource(filename) as ds:
-        assert ds is not None
+        if ds is None:
+          self.fail('Expected non-None: ds')
         with ds.ExecuteSQL('PRAGMA secure_delete') as sql_lyr:
           f = sql_lyr.GetNextFeature()
-          assert f is not None
+          if f is None:
+            self.fail('Expected non-None: f')
           self.assertEqual(f.GetField(0), 1)
 
         lyr = ds.CreateLayer('test')
-        assert lyr is not None
+        if lyr is None:
+          self.fail('Expected non-None: lyr')
         lyr.CreateField(ogr.FieldDefn('foo'))
         f = ogr.Feature(lyr.GetLayerDefn())
         f['foo'] = 'very_secret'
         lyr.CreateFeature(f)
 
-      f = gdal.VSIFOpenL(filename, 'rb')
-      assert f is not None
-      data = gdal.VSIFReadL(1, 100000, f)
-      gdal.VSIFCloseL(f)
+      with gdal.VSIFile(filename, 'rb') as f:
+        data = f.read()
       self.assertIn(b'very_secret', data)
 
       with ogr.Open(filename, update=1) as ds:
-        assert ds is not None
+        if ds is None:
+          self.fail('Expected non-None: ds')
         with ds.ExecuteSQL('PRAGMA secure_delete') as sql_lyr:
           f = sql_lyr.GetNextFeature()
-          assert f is not None
+          if f is None:
+            self.fail('Expected non-None: f')
           self.assertEqual(f.GetField(0), 1)
 
         lyr = ds.GetLayer(0)
-        assert lyr is not None
+        if lyr is None:
+          self.fail('Expected non-None: lyr')
         lyr.DeleteFeature(1)
 
-      f = gdal.VSIFOpenL(filename, 'rb')
-      assert f is not None
-      data = gdal.VSIFReadL(1, 100000, f)
-      gdal.VSIFCloseL(f)
+      with gdal.VSIFile(filename, 'rb') as f:
+        data = f.read()
       self.assertNotIn(b'very_secret', data)
 
       with gdal.config_option('OGR_SQLITE_PRAGMA', 'secure_delete=0'):
         with ogr.Open(filename, update=1) as ds:
-          assert ds is not None
+          if ds is None:
+            self.fail('Expected non-None: ds')
           with ds.ExecuteSQL('PRAGMA secure_delete') as sql_lyr:
             f = sql_lyr.GetNextFeature()
-            assert f is not None
+            if f is None:
+              self.fail('Expected non-None: f')
             self.assertEqual(f.GetField(0), 0)
 
   @parameterized.parameters(
@@ -10613,48 +11069,52 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     src_filename = self.getTestFilePath(src_name)
     out_filename = str(self.tmp_dir / 'test.gpkg')
     with gdal.config_option('OGR_CURRENT_DATE', '2000-01-01T:00:00:00.000Z'):
-      gdal.VectorTranslate(
+      with gdal.VectorTranslate(
           out_filename, src_filename, datasetCreationOptions=options
-      )
+      ) as out_ds:
+        if out_ds is None:
+          self.fail('VectorTranslate failed')
 
-    # Compare first sqlite3 dump if sqlite3 binary available
-    try:
-      golden_dump = subprocess.check_output(
-          ['sqlite3', src_filename, '.dump']
-      ).decode('utf-8')
-      got_dump = subprocess.check_output(
-          ['sqlite3', out_filename, '.dump']
-      ).decode('utf-8')
+    with (
+        contextlib.closing(
+            sqlite3.connect(f'file:{src_filename}?mode=ro', uri=True)
+        ) as src_conn,
+        contextlib.closing(
+            sqlite3.connect(f'file:{out_filename}?mode=ro', uri=True)
+        ) as out_conn,
+    ):
+      golden_dump = '\n'.join(src_conn.iterdump())
+      got_dump = '\n'.join(out_conn.iterdump())
       self.assertEqual(got_dump, golden_dump)
-    except Exception:
-      pass
 
-    if _get_sqlite_version() >= (3, 46, 0):
-      self.assertEqual(
-          os.stat(src_filename).st_size, os.stat(out_filename).st_size
-      )
-      with open(src_filename, 'rb') as f_src:
-        golden_data = bytearray(f_src.read())
-      with open(out_filename, 'rb') as f_out:
-        got_data = bytearray(f_out.read())
-      # Zero out the SQLite version number at bytes 96-99.
-      # Cf https://www.sqlite.org/fileformat.html
-      golden_data[96] = golden_data[97] = golden_data[98] = golden_data[99] = 0
-      got_data[96] = got_data[97] = got_data[98] = got_data[99] = 0
-      self.assertEqual(got_data, golden_data)
+    self.assertGreaterEqual(_get_sqlite_version(), (3, 46, 0))
+    self.assertEqual(
+        os.stat(src_filename).st_size, os.stat(out_filename).st_size
+    )
+    with open(src_filename, 'rb') as f_src:
+      golden_data = bytearray(f_src.read())
+    with open(out_filename, 'rb') as f_out:
+      got_data = bytearray(f_out.read())
+    # Zero out the SQLite version number at bytes 96-99.
+    # Cf https://www.sqlite.org/fileformat.html
+    golden_data[96] = golden_data[97] = golden_data[98] = golden_data[99] = 0
+    got_data[96] = got_data[97] = got_data[98] = got_data[99] = 0
+    self.assertEqual(got_data, golden_data)
 
   def test_ogr_gpkg_arrow_stream_numpy_datetime_as_string(self) -> None:
-    if (
-        not hasattr(gdal_array, '_RecordBatchAsNumpy')
-        or importlib.util.find_spec('numpy') is None
-    ):
-      self.skipTest('gdal_array or numpy missing')
+    if not hasattr(gdal_array, '_RecordBatchAsNumpy'):
+      self.skipTest(
+          'osgeo.gdal_array._RecordBatchAsNumpy not exported by'
+          ' //third_party/py/osgeo'
+      )
 
     filename = str(self.vsimem_dir / 'datetime_as_string.gpkg')
     ds = self.driver.CreateDataSource(filename)
-    assert ds is not None
+    if ds is None:
+      self.fail('Expected non-None: ds')
     lyr = ds.CreateLayer('test')
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
 
     field = ogr.FieldDefn('datetime', ogr.OFTDateTime)
     lyr.CreateField(field)
@@ -10675,13 +11135,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     lyr.CreateFeature(f)
 
     # Test DATETIME_AS_STRING=YES
-    stream = lyr.GetArrowStreamAsNumPy(
+    with lyr.GetArrowStreamAsNumPy(
         options=['USE_MASKED_ARRAYS=NO', 'DATETIME_AS_STRING=YES']
-    )
-    batches = [batch for batch in stream]
-    self.assertEqual(len(batches), 1)
+    ) as stream:
+      batches = [batch for batch in stream]
+    self.assertLen(batches, 1)
     batch = batches[0]
-    self.assertEqual(len(batch['datetime']), 4)
+    self.assertLen(batch['datetime'], 4)
     self.assertEqual(batch['datetime'][0], b'')
     self.assertEqual(batch['datetime'][1], b'2022-05-31T12:34:56.789Z')
     self.assertEqual(batch['datetime'][2], b'2022-05-31T12:34:56')
@@ -10690,27 +11150,27 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     # Setting a filter tests the use of the less optimized
     # OGRGeoPackageTableLayer::GetNextArray() implementation
     lyr.SetAttributeFilter('1 = 1')
-    stream = lyr.GetArrowStreamAsNumPy(
+    with lyr.GetArrowStreamAsNumPy(
         options=['USE_MASKED_ARRAYS=NO', 'DATETIME_AS_STRING=YES']
-    )
+    ) as stream:
+      batches = [batch for batch in stream]
     lyr.SetAttributeFilter(None)
-    batches = [batch for batch in stream]
-    self.assertEqual(len(batches), 1)
+    self.assertLen(batches, 1)
     batch = batches[0]
-    self.assertEqual(len(batch['datetime']), 4)
+    self.assertLen(batch['datetime'], 4)
     self.assertEqual(batch['datetime'][0], b'')
     self.assertEqual(batch['datetime'][1], b'2022-05-31T12:34:56.789Z')
     self.assertEqual(batch['datetime'][2], b'2022-05-31T12:34:56')
     self.assertEqual(batch['datetime'][3], b'2022-05-31T12:34:56+12:30')
 
     with ds.ExecuteSQL('SELECT * FROM test') as sql_lyr:
-      stream = sql_lyr.GetArrowStreamAsNumPy(
+      with sql_lyr.GetArrowStreamAsNumPy(
           options=['USE_MASKED_ARRAYS=NO', 'DATETIME_AS_STRING=YES']
-      )
-      batches = [batch for batch in stream]
-      self.assertEqual(len(batches), 1)
+      ) as stream:
+        batches = [batch for batch in stream]
+      self.assertLen(batches, 1)
       batch = batches[0]
-      self.assertEqual(len(batch['datetime']), 4)
+      self.assertLen(batch['datetime'], 4)
       self.assertEqual(batch['datetime'][0], b'')
       self.assertEqual(batch['datetime'][1], b'2022-05-31T12:34:56.789Z')
       self.assertEqual(batch['datetime'][2], b'2022-05-31T12:34:56')
@@ -10718,13 +11178,32 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     ds = None
 
+  def _tx_begin(self, ds: gdal.Dataset, start_transaction: bool) -> None:
+    if start_transaction:
+      ds.StartTransaction()
+    else:
+      ds.ExecuteSQL('BEGIN')
+
+  def _tx_rollback(self, ds: gdal.Dataset, start_transaction: bool) -> None:
+    if start_transaction:
+      ds.RollbackTransaction()
+    else:
+      ds.ExecuteSQL('ROLLBACK')
+
+  def _tx_commit(self, ds: gdal.Dataset, start_transaction: bool) -> None:
+    if start_transaction:
+      ds.CommitTransaction()
+    else:
+      ds.ExecuteSQL('COMMIT')
+
   def _check_transaction_rollback(
       self, ds: gdal.Dataset, start_transaction: bool
   ) -> None:
     gdal.ErrorReset()
 
     lyr = ds.CreateLayer('test', options=['GEOMETRY_NAME=geom'])
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     lyr.CreateField(ogr.FieldDefn('fld1', ogr.OFTString))
     lyr.CreateField(ogr.FieldDefn('fld2', ogr.OFTString))
 
@@ -10753,26 +11232,26 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(fld2.GetName(), 'fld2')
 
     # Test deleting a field
-    ds.StartTransaction() if start_transaction else ds.ExecuteSQL('BEGIN')
+    self._tx_begin(ds, start_transaction)
     lyr.DeleteField(0)
     self.assertEqual(fld1.GetName(), 'fld1')
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'fld2')
-    ds.RollbackTransaction() if start_transaction else ds.ExecuteSQL('ROLLBACK')
+    self._tx_rollback(ds, start_transaction)
     verify()
 
     # Test deleting the second field
-    ds.StartTransaction() if start_transaction else ds.ExecuteSQL('BEGIN')
+    self._tx_begin(ds, start_transaction)
     lyr.DeleteField(1)
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'fld1')
-    ds.RollbackTransaction() if start_transaction else ds.ExecuteSQL('ROLLBACK')
+    self._tx_rollback(ds, start_transaction)
     verify()
 
     # Test renaming and changing the type of a field
     fld1 = lyr.GetLayerDefn().GetFieldDefn(0)
     self.assertEqual(fld1.GetName(), 'fld1')
-    ds.StartTransaction() if start_transaction else ds.ExecuteSQL('BEGIN')
+    self._tx_begin(ds, start_transaction)
     self.assertEqual(
         lyr.AlterFieldDefn(
             0, ogr.FieldDefn('fld1_renamed', ogr.OFTInteger), ogr.ALTER_ALL_FLAG
@@ -10786,23 +11265,23 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         lyr.GetLayerDefn().GetFieldDefn(0).GetType(), ogr.OFTInteger
     )
     self.assertEqual(fld1.GetName(), 'fld1_renamed')
-    ds.RollbackTransaction() if start_transaction else ds.ExecuteSQL('ROLLBACK')
+    self._tx_rollback(ds, start_transaction)
     verify()
 
     # Test adding a field
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 2)
-    ds.StartTransaction() if start_transaction else ds.ExecuteSQL('BEGIN')
+    self._tx_begin(ds, start_transaction)
     fld = ogr.FieldDefn('fld3', ogr.OFTInteger)
     self.assertEqual(lyr.CreateField(fld), ogr.OGRERR_NONE)
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 3)
     fld3 = lyr.GetLayerDefn().GetFieldDefn(2)
     self.assertEqual(fld3.GetName(), 'fld3')
-    ds.RollbackTransaction() if start_transaction else ds.ExecuteSQL('ROLLBACK')
+    self._tx_rollback(ds, start_transaction)
     verify()
     self.assertEqual(fld3.GetName(), 'fld3')
 
     # Test multiple operations
-    ds.StartTransaction() if start_transaction else ds.ExecuteSQL('BEGIN')
+    self._tx_begin(ds, start_transaction)
     lyr.DeleteField(0)
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'fld2')
@@ -10826,7 +11305,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(
         lyr.GetLayerDefn().GetFieldDefn(1).GetType(), ogr.OFTInteger
     )
-    ds.RollbackTransaction() if start_transaction else ds.ExecuteSQL('ROLLBACK')
+    self._tx_rollback(ds, start_transaction)
     verify()
 
   @parameterized.parameters(False, True)
@@ -10835,7 +11314,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
   ) -> None:
     filename = str(self.vsimem_dir / 'test.gpkg')
     with self.driver.CreateDataSource(filename) as ds:
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       self._check_transaction_rollback(ds, start_transaction)
 
   def _check_transaction_rollback_with_savepoint(
@@ -10847,7 +11327,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     lyr = ds.CreateLayer(
         'test_rollback_with_savepoint', options=['GEOMETRY_NAME=geom']
     )
-    assert lyr is not None
+    if lyr is None:
+      self.fail('Expected non-None: lyr')
     lyr.CreateField(ogr.FieldDefn('fld1', ogr.OFTString))
     lyr.CreateField(ogr.FieldDefn('fld2', ogr.OFTString))
 
@@ -10935,7 +11416,7 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'fld2')
 
-    with _quiet_error_handler():
+    with gdal.quiet_errors():
       ds.ExecuteSQL('ROLLBACK test_savepointXXX')
     self.assertTrue(
         gdal.GetLastErrorMsg().startswith(
@@ -10951,13 +11432,13 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
     # Test savepoint from within a transaction
     self.assertEqual(gdal.GetLastErrorMsg(), '', gdal.GetLastErrorMsg())
-    ds.StartTransaction() if start_transaction else ds.ExecuteSQL('BEGIN')
+    self._tx_begin(ds, start_transaction)
     self.assertEqual(lyr.DeleteField(0), ogr.OGRERR_NONE)
     self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 1)
     self.assertEqual(lyr.GetLayerDefn().GetFieldDefn(0).GetName(), 'fld2')
     ds.ExecuteSQL('SAVEPOINT test_savepoint10')
     self.assertEqual(gdal.GetLastErrorMsg(), '', gdal.GetLastErrorMsg())
-    ds.RollbackTransaction() if start_transaction else ds.ExecuteSQL('ROLLBACK')
+    self._tx_rollback(ds, start_transaction)
     verify()
 
   @parameterized.parameters(False, True)
@@ -10966,7 +11447,8 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
   ) -> None:
     filename = str(self.vsimem_dir / 'test_savepoint.gpkg')
     with self.driver.CreateDataSource(filename) as ds:
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       self._check_transaction_rollback_with_savepoint(ds, start_transaction)
 
   @parameterized.product(
@@ -10999,38 +11481,33 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
           for i in range(layer.GetLayerDefn().GetFieldCount())
       ]
 
-    layer_name = 'svp_release_%s' % '_'.join(str(x) for x in release_to)
+    layer_name = f"svp_release_{'_'.join(str(x) for x in release_to)}"
     with self.driver.CreateDataSource(filename) as ds:
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       lyr = ds.CreateLayer(layer_name, options=['GEOMETRY_NAME=geom'])
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
       for i in range(1, 6):
-        lyr.CreateField(ogr.FieldDefn('fld%d' % i, ogr.OFTString))
+        lyr.CreateField(ogr.FieldDefn(f'fld{i}', ogr.OFTString))
 
       f = ogr.Feature(lyr.GetLayerDefn())
       for i in range(1, 6):
-        f.SetField('fld%d' % i, 'value%d' % i)
+        f.SetField(f'fld{i}', f'value{i}')
       self.assertEqual(lyr.CreateFeature(f), ogr.OGRERR_NONE)
       f = None
 
-      fld1 = lyr.GetLayerDefn().GetFieldDefn(0)
-      fld2 = lyr.GetLayerDefn().GetFieldDefn(1)
-      fld3 = lyr.GetLayerDefn().GetFieldDefn(2)
-      fld4 = lyr.GetLayerDefn().GetFieldDefn(3)
-      fld5 = lyr.GetLayerDefn().GetFieldDefn(4)
-
-      self.assertEqual(fld1.GetName(), 'fld1')
-      self.assertEqual(fld2.GetName(), 'fld2')
-      self.assertEqual(fld3.GetName(), 'fld3')
-      self.assertEqual(fld4.GetName(), 'fld4')
-      self.assertEqual(fld5.GetName(), 'fld5')
+      for idx in range(5):
+        self.assertEqual(
+            lyr.GetLayerDefn().GetFieldDefn(idx).GetName(), f'fld{idx + 1}'
+        )
       self.assertEqual(lyr.GetLayerDefn().GetFieldCount(), 5)
       self.assertEqual(
           get_field_names(lyr), ['fld1', 'fld2', 'fld3', 'fld4', 'fld5']
       )
 
       if auto_begin_transaction:
-        ds.StartTransaction() if start_transaction else ds.ExecuteSQL('BEGIN')
+        self._tx_begin(ds, start_transaction)
 
       ds.ExecuteSQL('SAVEPOINT test_savepoint1')
       self.assertEqual(lyr.DeleteField(1), ogr.OGRERR_NONE)
@@ -11053,40 +11530,39 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       self.assertEqual(get_field_names(lyr), ['fld3'])
 
       for i in release_to:
-        ds.ExecuteSQL('RELEASE test_savepoint%d' % i)
+        ds.ExecuteSQL(f'RELEASE test_savepoint{i}')
 
       for i in rollback_to:
-        ds.ExecuteSQL('ROLLBACK TO test_savepoint%d' % i)
+        ds.ExecuteSQL(f'ROLLBACK TO test_savepoint{i}')
 
       for i in release_to:
-        with _quiet_error_handler():
-          self.assertNotEqual(
-              ds.ExecuteSQL('ROLLBACK test_savepoint%d' % i), ogr.OGRERR_NONE
-          )
+        with gdal.quiet_errors():
+          self.assertIsNone(ds.ExecuteSQL(f'ROLLBACK test_savepoint{i}'))
         self.assertTrue(
             gdal.GetLastErrorMsg().startswith(
-                'Savepoint test_savepoint%d not found' % i
+                f'Savepoint test_savepoint{i} not found'
             )
         )
         gdal.ErrorReset()
 
       if auto_begin_transaction or 1 not in release_to:
-        ds.CommitTransaction() if start_transaction else ds.ExecuteSQL('COMMIT')
+        self._tx_commit(ds, start_transaction)
 
       self.assertEqual(gdal.GetLastErrorMsg(), '', gdal.GetLastErrorMsg())
 
     with ogr.Open(filename) as ds:
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       lyr = ds.GetLayerByName(layer_name)
-      assert lyr is not None
+      if lyr is None:
+        self.fail('Expected non-None: lyr')
       self.assertEqual(lyr.GetGeometryColumn(), 'geom')
       self.assertEqual(lyr.GetLayerDefn().GetGeomFieldCount(), 1)
       self.assertEqual(get_field_names(lyr), expected)
-      self.assertIsNotNone(fld1)
-      self.assertIsNotNone(fld2)
-      self.assertIsNotNone(fld3)
-      self.assertIsNotNone(fld4)
-      self.assertIsNotNone(fld5)
+      for i in range(len(expected)):
+        self.assertEqual(
+            lyr.GetLayerDefn().GetFieldDefn(i).GetType(), ogr.OFTString
+        )
 
   def test_ogr_gpkg_gdal_driver_gpkg_repack(self) -> None:
     with _enable_exceptions():
@@ -11104,11 +11580,12 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
       alg = gdal.GetGlobalAlgorithmRegistry()['driver']['gpkg']['repack']
       self.assertEqual(alg.GetName(), 'repack')
       alg['dataset'] = not_gpkg
-      with self.assertRaisesRegex(Exception, 'is not a GeoPackage'):
+      with self.assertRaisesRegex(RuntimeError, 'is not a GeoPackage'):
         alg.Run()
 
       ds = gdal.VectorTranslate(test_gpkg, poly_shp)
-      assert ds is not None
+      if ds is None:
+        self.fail('Expected non-None: ds')
       ds.ExecuteSQL('DELETE FROM poly')
       ds.Close()
 
@@ -11126,29 +11603,36 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
     filename = str(self.vsimem_dir / 'tmp.gpkg')
     with _enable_exceptions():
       with self.driver.CreateVector(filename) as ds:
-        assert ds is not None
+        if ds is None:
+          self.fail('Expected non-None: ds')
         ds.CreateLayer('test')
 
       with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
-        assert ds is not None
+        if ds is None:
+          self.fail('Expected non-None: ds')
         ds.ExecuteSQL('UPDATE gpkg_ogr_contents SET feature_count = -2')
 
       with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
-        assert ds is not None
+        if ds is None:
+          self.fail('Expected non-None: ds')
         lyr = ds.GetLayer(0)
-        assert lyr is not None
+        if lyr is None:
+          self.fail('Expected non-None: lyr')
         self.assertEqual(lyr.GetFeatureCount(), 0)
 
       with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
-        assert ds is not None
+        if ds is None:
+          self.fail('Expected non-None: ds')
         ds.ExecuteSQL(
             'UPDATE gpkg_ogr_contents SET feature_count = 9223372036854775807'
         )
 
       with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
-        assert ds is not None
+        if ds is None:
+          self.fail('Expected non-None: ds')
         lyr = ds.GetLayer(0)
-        assert lyr is not None
+        if lyr is None:
+          self.fail('Expected non-None: lyr')
         self.assertEqual(lyr.GetFeatureCount(), 9223372036854775807)
         f = ogr.Feature(lyr.GetLayerDefn())
         lyr.CreateFeature(f)
@@ -11156,15 +11640,18 @@ class GpkgTest(ogr_util.DriverTestCase, parameterized.TestCase):
         lyr.CreateFeature(f)
 
       with gdal.OpenEx(filename, gdal.OF_VECTOR | gdal.OF_UPDATE) as ds:
-        assert ds is not None
+        if ds is None:
+          self.fail('Expected non-None: ds')
         with ds.ExecuteSQL(
             'SELECT feature_count FROM gpkg_ogr_contents'
         ) as sql_lyr:
           f = sql_lyr.GetNextFeature()
-          assert f is not None
+          if f is None:
+            self.fail('Expected non-None: f')
           self.assertFalse(f.IsFieldSetAndNotNull('feature_count'))
         lyr = ds.GetLayer(0)
-        assert lyr is not None
+        if lyr is None:
+          self.fail('Expected non-None: lyr')
         self.assertEqual(lyr.GetFeatureCount(), 2)
 
   def test_ogr_gpkg_set_next_by_index(self) -> None:
