@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,37 +12,89 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests the gdal2tiles commandline application."""
+"""Tests the gdal2tiles commandline application.
+
+https://github.com/OSGeo/gdal/blob/master/autotest/pyscripts/test_gdal2tiles.py
+"""
 
 import os
 import subprocess
-import tempfile
-import unittest
 
-import gflags as flags
-from autotest2.gcore import gcore_util
-from autotest2.gdrivers import gdrivers_util
+from osgeo import gdal
 
-FLAGS = flags.FLAGS
+from google3.pyglib import resources
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 
 
-@gdrivers_util.SkipIfDriverMissing(gdrivers_util.PNG_DRIVER)
-@gdrivers_util.SkipIfDriverMissing(gdrivers_util.MEM_DRIVER)
-class Gdal2tilesTest(unittest.TestCase):
+class Gdal2tilesTest(googletest.TestCase):
 
-  @gdrivers_util.SkipIfDriverMissing(gdrivers_util.GTIFF_DRIVER)
+  def setUp(self):
+    super().setUp()
+    self.binary = os.path.join(
+        resources.GetARootDirWithAllResources(),
+        'google3/third_party/gdal/gdal2tiles',
+    )
+
+  def testVersion(self):
+    result = subprocess.run(
+        [self.binary, '--version'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    self.assertRegex(result.stdout.strip(), r'^GDAL \d+\.\d+')
+
   def testWithSingleTiff(self):
-    inputpath = gcore_util.GetTestFilePath('byte.tif')
-    outputdir = tempfile.mkdtemp(dir=FLAGS.test_tmpdir)
-    binary = os.path.join('TODO(schwehr): Where?',
-                          'gdal2tiles')
-    cmd = [binary, '-z 11', inputpath, outputdir]
+    input_path = gcore_util.GetTestFilePath('byte.tif')
+    output_dir = self.create_tempdir().full_path
+    cmd = [self.binary, '-z', '10-11', input_path, output_dir]
     subprocess.check_call(cmd)
 
-    # Checks the existence of the tile tree.
-    self.assertTrue(os.path.exists(
-        os.path.join(outputdir, '11', '354', '1229.png')))
+    base_tile = os.path.join(output_dir, '11', '354', '1229.png')
+    overview_tile = os.path.join(output_dir, '10', '177', '614.png')
+    self.assertTrue(os.path.exists(base_tile))
+    self.assertTrue(os.path.exists(overview_tile))
+    self.assertTrue(
+        os.path.exists(os.path.join(output_dir, 'tilemapresource.xml'))
+    )
+    with gdal.Open(base_tile) as ds:
+      self.assertIsNotNone(ds)
+      self.assertEqual(ds.RasterXSize, 256)
+      self.assertEqual(ds.RasterYSize, 256)
+
+  def testMultiProcess(self):
+    input_path = gcore_util.GetTestFilePath('byte.tif')
+    output_dir = self.create_tempdir().full_path
+    cmd = [
+        self.binary,
+        '--processes=2',
+        '-z',
+        '10-11',
+        input_path,
+        output_dir,
+    ]
+    subprocess.check_call(cmd)
+
+    self.assertTrue(
+        os.path.exists(os.path.join(output_dir, '11', '354', '1229.png'))
+    )
+    self.assertTrue(
+        os.path.exists(os.path.join(output_dir, '10', '177', '614.png'))
+    )
+
+  def testMissingInputFailsWithoutUseExceptionsWarning(self):
+    output_dir = self.create_tempdir().full_path
+    missing_path = os.path.join(output_dir, 'does_not_exist.tif')
+    result = subprocess.run(
+        [self.binary, missing_path, output_dir],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self.assertNotEqual(result.returncode, 0)
+    self.assertNotIn('FutureWarning', result.stderr)
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()
