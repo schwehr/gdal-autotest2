@@ -15,16 +15,16 @@
 
 import os
 import subprocess
+import unittest
 
 from absl import flags
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 
 FLAGS = flags.FLAGS
 
 
-class Ogr2OgrTest(googletest.TestCase):
+class Ogr2OgrTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -138,4 +138,4 @@ class Ogr2OgrTest(googletest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

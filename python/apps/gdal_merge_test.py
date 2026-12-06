@@ -44,12 +44,13 @@ https://github.com/OSGeo/gdal/blob/master/autotest/pyscripts/test_gdal_merge.py
 
 import os
 import subprocess
+import tempfile
+import unittest
 
 from osgeo import gdal
 from osgeo import osr
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 
 
@@ -94,7 +95,7 @@ def create_sample_tiffs(tmp_dir: str) -> list[str]:
   return [sample1_tif, sample2_tif, sample3_tif, sample4_tif]
 
 
-class GdalMergeTest(googletest.TestCase):
+class GdalMergeTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -123,169 +124,169 @@ class GdalMergeTest(googletest.TestCase):
     self.assertIn('Generic GDAL utility command options:', result)
 
   def testWithSingleTiff(self):
-    tmp_dir = self.create_tempdir().full_path
-    input_path = gcore_util.GetTestFilePath('byte.tif')
-    output_tif = os.path.join(tmp_dir, 'test_gdal_merge_1.tif')
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      input_path = gcore_util.GetTestFilePath('byte.tif')
+      output_tif = os.path.join(tmp_dir, 'test_gdal_merge_1.tif')
 
-    cmd = [self.binary, '-o', output_tif, input_path]
-    subprocess.check_call(cmd)
+      cmd = [self.binary, '-o', output_tif, input_path]
+      subprocess.check_call(cmd)
 
-    ds_output = gdal.Open(output_tif)
-    self.assertEqual(ds_output.GetRasterBand(1).Checksum(), 4672)
+      ds_output = gdal.Open(output_tif)
+      self.assertEqual(ds_output.GetRasterBand(1).Checksum(), 4672)
 
   def testMerge4Tiles(self):
-    tmp_dir = self.create_tempdir().full_path
-    output_tif = os.path.join(tmp_dir, 'test_gdal_merge_2.tif')
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      output_tif = os.path.join(tmp_dir, 'test_gdal_merge_2.tif')
 
-    cmd = [self.binary, '-q', '-o', output_tif] + create_sample_tiffs(tmp_dir)
-    subprocess.check_call(cmd)
+      cmd = [self.binary, '-q', '-o', output_tif] + create_sample_tiffs(tmp_dir)
+      subprocess.check_call(cmd)
 
-    ds_output = gdal.Open(output_tif)
-    gt = ds_output.GetGeoTransform()
-    expected_gt = [2, 0.1, 0, 49, 0, -0.1]
-    self.assertNotEqual(
-        ds_output.GetProjectionRef().find('WGS 84'),
-        -1,
-        'Expected WGS 84\nGot : %s' % (ds_output.GetProjectionRef()),
-    )
-    for i in range(6):
-      self.assertAlmostEqual(
-          gt[i],
-          expected_gt[i],
-          5,
-          'Expected : %s\nGot : %s'
-          % (
-              expected_gt,
-              gt,
-          ),
+      ds_output = gdal.Open(output_tif)
+      gt = ds_output.GetGeoTransform()
+      expected_gt = [2, 0.1, 0, 49, 0, -0.1]
+      self.assertNotEqual(
+          ds_output.GetProjectionRef().find('WGS 84'),
+          -1,
+          'Expected WGS 84\nGot : %s' % (ds_output.GetProjectionRef()),
       )
-    self.assertTrue(
-        ds_output.RasterXSize == 20 and ds_output.RasterYSize == 20,
-        'Wrong raster dimensions : %d x %d'
-        % (ds_output.RasterXSize, ds_output.RasterYSize),
-    )
-    self.assertEqual(
-        ds_output.RasterCount,
-        1,
-        'Wrong raster count : %d ' % (ds_output.RasterCount),
-    )
-    self.assertEqual(
-        ds_output.GetRasterBand(1).Checksum(), 3508, 'Wrong checksum'
-    )
+      for i in range(6):
+        self.assertAlmostEqual(
+            gt[i],
+            expected_gt[i],
+            5,
+            'Expected : %s\nGot : %s'
+            % (
+                expected_gt,
+                gt,
+            ),
+        )
+      self.assertTrue(
+          ds_output.RasterXSize == 20 and ds_output.RasterYSize == 20,
+          'Wrong raster dimensions : %d x %d'
+          % (ds_output.RasterXSize, ds_output.RasterYSize),
+      )
+      self.assertEqual(
+          ds_output.RasterCount,
+          1,
+          'Wrong raster count : %d ' % (ds_output.RasterCount),
+      )
+      self.assertEqual(
+          ds_output.GetRasterBand(1).Checksum(), 3508, 'Wrong checksum'
+      )
 
   def testSeparateAndVOptions(self):
-    tmp_dir = self.create_tempdir().full_path
-    output_tif = os.path.join(tmp_dir, 'test_gdal_merge_3.tif')
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      output_tif = os.path.join(tmp_dir, 'test_gdal_merge_3.tif')
 
-    cmd = [
-        self.binary,
-        '-separate',
-        '-v',
-        '-o',
-        output_tif,
-    ] + create_sample_tiffs(tmp_dir)
-    subprocess.check_call(cmd)
+      cmd = [
+          self.binary,
+          '-separate',
+          '-v',
+          '-o',
+          output_tif,
+      ] + create_sample_tiffs(tmp_dir)
+      subprocess.check_call(cmd)
 
-    ds_output = gdal.Open(output_tif)
-    gt = ds_output.GetGeoTransform()
-    expected_gt = [2, 0.1, 0, 49, 0, -0.1]
-    self.assertNotEqual(
-        ds_output.GetProjectionRef().find('WGS 84'),
-        -1,
-        'Expected WGS 84\nGot : %s' % (ds_output.GetProjectionRef()),
-    )
-    for i in range(6):
-      self.assertAlmostEqual(
-          gt[i],
-          expected_gt[i],
-          5,
-          'Expected : %s\nGot : %s'
-          % (
-              expected_gt,
-              gt,
-          ),
+      ds_output = gdal.Open(output_tif)
+      gt = ds_output.GetGeoTransform()
+      expected_gt = [2, 0.1, 0, 49, 0, -0.1]
+      self.assertNotEqual(
+          ds_output.GetProjectionRef().find('WGS 84'),
+          -1,
+          'Expected WGS 84\nGot : %s' % (ds_output.GetProjectionRef()),
       )
-    self.assertTrue(
-        ds_output.RasterXSize == 20 and ds_output.RasterYSize == 20,
-        'Wrong raster dimensions : %d x %d'
-        % (ds_output.RasterXSize, ds_output.RasterYSize),
-    )
-    self.assertEqual(
-        ds_output.RasterCount,
-        4,
-        'Wrong raster count : %d ' % (ds_output.RasterCount),
-    )
-    self.assertEqual(ds_output.GetRasterBand(1).Checksum(), 0, 'Wrong checksum')
+      for i in range(6):
+        self.assertAlmostEqual(
+            gt[i],
+            expected_gt[i],
+            5,
+            'Expected : %s\nGot : %s'
+            % (
+                expected_gt,
+                gt,
+            ),
+        )
+      self.assertTrue(
+          ds_output.RasterXSize == 20 and ds_output.RasterYSize == 20,
+          'Wrong raster dimensions : %d x %d'
+          % (ds_output.RasterXSize, ds_output.RasterYSize),
+      )
+      self.assertEqual(
+          ds_output.RasterCount,
+          4,
+          'Wrong raster count : %d ' % (ds_output.RasterCount),
+      )
+      self.assertEqual(ds_output.GetRasterBand(1).Checksum(), 0, 'Wrong checksum')
 
   def testInitOption(self):
-    tmp_dir = self.create_tempdir().full_path
-    output_tif = os.path.join(tmp_dir, 'test_gdal_merge_4.tif')
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      output_tif = os.path.join(tmp_dir, 'test_gdal_merge_4.tif')
 
-    cmd = [self.binary, '-init', '255', '-o', output_tif] + create_sample_tiffs(
-        tmp_dir
-    )
-    subprocess.check_call(cmd)
+      cmd = [self.binary, '-init', '255', '-o', output_tif] + create_sample_tiffs(
+          tmp_dir
+      )
+      subprocess.check_call(cmd)
 
-    ds_output = gdal.Open(output_tif)
-    self.assertEqual(
-        ds_output.GetRasterBand(1).Checksum(), 3508, 'Wrong checksum'
-    )
+      ds_output = gdal.Open(output_tif)
+      self.assertEqual(
+          ds_output.GetRasterBand(1).Checksum(), 3508, 'Wrong checksum'
+      )
 
   def testMergingWithAlphaBand(self):
-    tmp_dir = self.create_tempdir().full_path
-    drv = gdal.GetDriverByName('GTiff')
-    srs = osr.SpatialReference()
-    srs.SetWellKnownGeogCS('WGS84')
-    wkt = srs.ExportToWkt()
-    input1_tif = os.path.join(tmp_dir, 'in5.tif')
-    with drv.Create(input1_tif, 10, 10, 4) as ds_input1:
-      ds_input1.SetProjection(wkt)
-      ds_input1.SetGeoTransform([2, 0.1, 0, 49, 0, -0.1])
-      ds_input1.GetRasterBand(1).Fill(255)
-    input2_tif = os.path.join(tmp_dir, 'in6.tif')
-    with drv.Create(input2_tif, 10, 10, 4) as ds_input2:
-      ds_input2.SetProjection(wkt)
-      ds_input2.SetGeoTransform([2, 0.1, 0, 49, 0, -0.1])
-      ds_input2.GetRasterBand(2).Fill(255)
-      ds_input2.GetRasterBand(4).Fill(255)
-      cs = ds_input2.GetRasterBand(4).Checksum()
-    output_tif = os.path.join(tmp_dir, 'test_gdal_merge_5.tif')
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      drv = gdal.GetDriverByName('GTiff')
+      srs = osr.SpatialReference()
+      srs.SetWellKnownGeogCS('WGS84')
+      wkt = srs.ExportToWkt()
+      input1_tif = os.path.join(tmp_dir, 'in5.tif')
+      with drv.Create(input1_tif, 10, 10, 4) as ds_input1:
+        ds_input1.SetProjection(wkt)
+        ds_input1.SetGeoTransform([2, 0.1, 0, 49, 0, -0.1])
+        ds_input1.GetRasterBand(1).Fill(255)
+      input2_tif = os.path.join(tmp_dir, 'in6.tif')
+      with drv.Create(input2_tif, 10, 10, 4) as ds_input2:
+        ds_input2.SetProjection(wkt)
+        ds_input2.SetGeoTransform([2, 0.1, 0, 49, 0, -0.1])
+        ds_input2.GetRasterBand(2).Fill(255)
+        ds_input2.GetRasterBand(4).Fill(255)
+        cs = ds_input2.GetRasterBand(4).Checksum()
+      output_tif = os.path.join(tmp_dir, 'test_gdal_merge_5.tif')
 
-    cmd = [self.binary, '-o', output_tif, input1_tif, input2_tif]
-    subprocess.check_call(cmd)
+      cmd = [self.binary, '-o', output_tif, input1_tif, input2_tif]
+      subprocess.check_call(cmd)
 
-    with gdal.Open(output_tif) as ds_output1:
-      self.assertEqual(
-          ds_output1.GetRasterBand(1).Checksum(), 0, 'Wrong checksum'
-      )
-      self.assertEqual(
-          ds_output1.GetRasterBand(2).Checksum(), cs, 'Wrong checksum'
-      )
-      self.assertEqual(
-          ds_output1.GetRasterBand(3).Checksum(), 0, 'Wrong checksum'
-      )
-      self.assertEqual(
-          ds_output1.GetRasterBand(4).Checksum(), cs, 'Wrong checksum'
-      )
-    os.unlink(output_tif)
+      with gdal.Open(output_tif) as ds_output1:
+        self.assertEqual(
+            ds_output1.GetRasterBand(1).Checksum(), 0, 'Wrong checksum'
+        )
+        self.assertEqual(
+            ds_output1.GetRasterBand(2).Checksum(), cs, 'Wrong checksum'
+        )
+        self.assertEqual(
+            ds_output1.GetRasterBand(3).Checksum(), 0, 'Wrong checksum'
+        )
+        self.assertEqual(
+            ds_output1.GetRasterBand(4).Checksum(), cs, 'Wrong checksum'
+        )
+      os.unlink(output_tif)
 
-    cmd = [self.binary, '-o', output_tif, input1_tif, input2_tif]
-    subprocess.check_call(cmd)
+      cmd = [self.binary, '-o', output_tif, input1_tif, input2_tif]
+      subprocess.check_call(cmd)
 
-    with gdal.Open(output_tif) as ds_output2:
-      self.assertEqual(
-          ds_output2.GetRasterBand(1).Checksum(), 0, 'Wrong checksum'
-      )
-      self.assertEqual(
-          ds_output2.GetRasterBand(2).Checksum(), cs, 'Wrong checksum'
-      )
-      self.assertEqual(
-          ds_output2.GetRasterBand(3).Checksum(), 0, 'Wrong checksum'
-      )
-      self.assertEqual(
-          ds_output2.GetRasterBand(4).Checksum(), cs, 'Wrong checksum'
-      )
+      with gdal.Open(output_tif) as ds_output2:
+        self.assertEqual(
+            ds_output2.GetRasterBand(1).Checksum(), 0, 'Wrong checksum'
+        )
+        self.assertEqual(
+            ds_output2.GetRasterBand(2).Checksum(), cs, 'Wrong checksum'
+        )
+        self.assertEqual(
+            ds_output2.GetRasterBand(3).Checksum(), 0, 'Wrong checksum'
+        )
+        self.assertEqual(
+            ds_output2.GetRasterBand(4).Checksum(), cs, 'Wrong checksum'
+        )
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

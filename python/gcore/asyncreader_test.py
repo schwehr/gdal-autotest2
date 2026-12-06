@@ -42,10 +42,10 @@ https://github.com/OSGeo/gdal/blob/master/autotest/gcore/asyncreader.py
 """
 
 import contextlib
+import unittest
 
 from osgeo import gdal
 
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python import gdaltest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
@@ -92,7 +92,7 @@ class AsyncReaderTest(gdaltest.TestCase):
 
     self.assertEqual(checksum, expected)
 
-  @googletest.skip(
+  @unittest.skip(
       'The api has no google3 users and the test fails in'
       ' `src.EndAsyncReader(asyncreader)`.'
   )
@@ -108,4 +108,4 @@ class AsyncReaderTest(gdaltest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

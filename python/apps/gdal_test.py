@@ -16,13 +16,14 @@
 import json
 import os
 import subprocess
+import tempfile
+import unittest
 import zipfile
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 
 
-class GdalCliTest(googletest.TestCase):
+class GdalCliTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -111,65 +112,65 @@ class GdalCliTest(googletest.TestCase):
     for subcmd in ('copy:', 'delete:', 'list:', 'move:', 'sozip:', 'sync:'):
       self.assertIn(subcmd, help_out)
 
-    tempdir = self.create_tempdir().full_path
-    src_path = os.path.join(tempdir, 'hello.txt')
-    copied_path = os.path.join(tempdir, 'copied.txt')
-    moved_path = os.path.join(tempdir, 'moved.txt')
-    zip_path = os.path.join(tempdir, 'archive.zip')
-    sync_dir = os.path.join(tempdir, 'synced')
+    with tempfile.TemporaryDirectory() as tempdir:
+      src_path = os.path.join(tempdir, 'hello.txt')
+      copied_path = os.path.join(tempdir, 'copied.txt')
+      moved_path = os.path.join(tempdir, 'moved.txt')
+      zip_path = os.path.join(tempdir, 'archive.zip')
+      sync_dir = os.path.join(tempdir, 'synced')
 
-    expected_content = 'hello gdal cli\n' * 32
-    with open(src_path, 'w', encoding='utf-8') as f:
-      f.write(expected_content)
+      expected_content = 'hello gdal cli\n' * 32
+      with open(src_path, 'w', encoding='utf-8') as f:
+        f.write(expected_content)
 
-    subprocess.check_call([self.binary, 'vsi', 'copy', src_path, copied_path])
-    with open(copied_path, 'r', encoding='utf-8') as f:
-      self.assertEqual(f.read(), expected_content)
+      subprocess.check_call([self.binary, 'vsi', 'copy', src_path, copied_path])
+      with open(copied_path, 'r', encoding='utf-8') as f:
+        self.assertEqual(f.read(), expected_content)
 
-    subprocess.check_call([self.binary, 'vsi', 'move', copied_path, moved_path])
-    self.assertFalse(os.path.exists(copied_path))
-    with open(moved_path, 'r', encoding='utf-8') as f:
-      self.assertEqual(f.read(), expected_content)
+      subprocess.check_call([self.binary, 'vsi', 'move', copied_path, moved_path])
+      self.assertFalse(os.path.exists(copied_path))
+      with open(moved_path, 'r', encoding='utf-8') as f:
+        self.assertEqual(f.read(), expected_content)
 
-    list_out = subprocess.check_output(
-        [self.binary, 'vsi', 'list', '--format', 'json', tempdir]
-    ).decode()
-    entries = json.loads(list_out)
-    self.assertCountEqual(entries, ['hello.txt', 'moved.txt'])
+      list_out = subprocess.check_output(
+          [self.binary, 'vsi', 'list', '--format', 'json', tempdir]
+      ).decode()
+      entries = json.loads(list_out)
+      self.assertCountEqual(entries, ['hello.txt', 'moved.txt'])
 
-    os.makedirs(sync_dir)
-    subprocess.check_call([self.binary, 'vsi', 'sync', src_path, sync_dir])
-    with open(os.path.join(sync_dir, 'hello.txt'), 'r', encoding='utf-8') as f:
-      self.assertEqual(f.read(), expected_content)
+      os.makedirs(sync_dir)
+      subprocess.check_call([self.binary, 'vsi', 'sync', src_path, sync_dir])
+      with open(os.path.join(sync_dir, 'hello.txt'), 'r', encoding='utf-8') as f:
+        self.assertEqual(f.read(), expected_content)
 
-    subprocess.check_call([
-        self.binary,
-        'vsi',
-        'sozip',
-        'create',
-        '-j',
-        '--enable-sozip=yes',
-        '--sozip-chunk-size=128',
-        src_path,
-        zip_path,
-    ])
-    self.assertTrue(os.path.exists(zip_path))
-    with zipfile.ZipFile(zip_path, 'r') as zf:
-      self.assertEqual(zf.read('hello.txt').decode('utf-8'), expected_content)
+      subprocess.check_call([
+          self.binary,
+          'vsi',
+          'sozip',
+          'create',
+          '-j',
+          '--enable-sozip=yes',
+          '--sozip-chunk-size=128',
+          src_path,
+          zip_path,
+      ])
+      self.assertTrue(os.path.exists(zip_path))
+      with zipfile.ZipFile(zip_path, 'r') as zf:
+        self.assertEqual(zf.read('hello.txt').decode('utf-8'), expected_content)
 
-    sozip_list = subprocess.check_output(
-        [self.binary, 'vsi', 'sozip', 'list', zip_path]
-    ).decode()
-    self.assertIn('hello.txt', sozip_list)
-    self.assertIn('128 bytes', sozip_list)
+      sozip_list = subprocess.check_output(
+          [self.binary, 'vsi', 'sozip', 'list', zip_path]
+      ).decode()
+      self.assertIn('hello.txt', sozip_list)
+      self.assertIn('128 bytes', sozip_list)
 
-    sozip_validate = subprocess.check_output(
-        [self.binary, 'vsi', 'sozip', 'validate', zip_path]
-    ).decode()
-    self.assertIn('contains 1 SOZip-enabled file(s)', sozip_validate)
+      sozip_validate = subprocess.check_output(
+          [self.binary, 'vsi', 'sozip', 'validate', zip_path]
+      ).decode()
+      self.assertIn('contains 1 SOZip-enabled file(s)', sozip_validate)
 
-    subprocess.check_call([self.binary, 'vsi', 'delete', moved_path])
-    self.assertFalse(os.path.exists(moved_path))
+      subprocess.check_call([self.binary, 'vsi', 'delete', moved_path])
+      self.assertFalse(os.path.exists(moved_path))
 
   def testInvalidSubcommandFails(self):
     with self.assertRaises(subprocess.CalledProcessError) as ctx:
@@ -188,4 +189,4 @@ class GdalCliTest(googletest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

@@ -38,8 +38,9 @@ Rewrite of
 https://github.com/OSGeo/gdal/blob/master/autotest/osr/osr_pci.py
 """
 
+import unittest
+
 from osgeo import osr
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python import gdaltest
 
 # pylint:disable-next=bad-whitespace
@@ -211,4 +212,4 @@ class OsrPci(gdaltest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

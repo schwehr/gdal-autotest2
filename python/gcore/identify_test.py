@@ -44,9 +44,9 @@ TODO(schwehr): Create a pretty differencing tool for WKT.
 """
 
 import os
+import unittest
 
 from osgeo import gdal
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
@@ -105,4 +105,4 @@ class IdentTest(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

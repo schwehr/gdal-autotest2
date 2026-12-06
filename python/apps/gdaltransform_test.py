@@ -15,12 +15,12 @@
 
 import os
 import subprocess
+import unittest
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 
 
-class GdalTransformTest(googletest.TestCase):
+class GdalTransformTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -56,4 +56,4 @@ class GdalTransformTest(googletest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

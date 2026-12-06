@@ -46,8 +46,8 @@ https://github.com/OSGeo/gdal/blob/master/autotest/gdrivers/aigrid.py
 """
 import glob
 import os
+import unittest
 
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 DRIVER = gdrivers_util.AIG_DRIVER
@@ -85,4 +85,4 @@ class TestRead(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

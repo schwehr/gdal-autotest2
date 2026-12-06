@@ -40,8 +40,9 @@ Rewrite of
 
 https://github.com/OSGeo/gdal/blob/master/autotest/osr/osr_ozi.py
 """
+import unittest
+
 from osgeo import osr
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python import gdaltest
 
 
@@ -112,4 +113,4 @@ class OsrOzi(gdaltest.TestCase):
     self.assertIsSame(srs, expected_srs)
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

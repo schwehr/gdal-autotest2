@@ -19,15 +19,16 @@ https://github.com/OSGeo/gdal/blob/master/autotest/pyscripts/test_gdal2tiles.py
 
 import os
 import subprocess
+import tempfile
+import unittest
 
 from osgeo import gdal
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 
 
-class Gdal2tilesTest(googletest.TestCase):
+class Gdal2tilesTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -47,54 +48,54 @@ class Gdal2tilesTest(googletest.TestCase):
 
   def testWithSingleTiff(self):
     input_path = gcore_util.GetTestFilePath('byte.tif')
-    output_dir = self.create_tempdir().full_path
-    cmd = [self.binary, '-z', '10-11', input_path, output_dir]
-    subprocess.check_call(cmd)
+    with tempfile.TemporaryDirectory() as output_dir:
+      cmd = [self.binary, '-z', '10-11', input_path, output_dir]
+      subprocess.check_call(cmd)
 
-    base_tile = os.path.join(output_dir, '11', '354', '1229.png')
-    overview_tile = os.path.join(output_dir, '10', '177', '614.png')
-    self.assertTrue(os.path.exists(base_tile))
-    self.assertTrue(os.path.exists(overview_tile))
-    self.assertTrue(
-        os.path.exists(os.path.join(output_dir, 'tilemapresource.xml'))
-    )
-    with gdal.Open(base_tile) as ds:
-      self.assertIsNotNone(ds)
-      self.assertEqual(ds.RasterXSize, 256)
-      self.assertEqual(ds.RasterYSize, 256)
+      base_tile = os.path.join(output_dir, '11', '354', '1229.png')
+      overview_tile = os.path.join(output_dir, '10', '177', '614.png')
+      self.assertTrue(os.path.exists(base_tile))
+      self.assertTrue(os.path.exists(overview_tile))
+      self.assertTrue(
+          os.path.exists(os.path.join(output_dir, 'tilemapresource.xml'))
+      )
+      with gdal.Open(base_tile) as ds:
+        self.assertIsNotNone(ds)
+        self.assertEqual(ds.RasterXSize, 256)
+        self.assertEqual(ds.RasterYSize, 256)
 
   def testMultiProcess(self):
     input_path = gcore_util.GetTestFilePath('byte.tif')
-    output_dir = self.create_tempdir().full_path
-    cmd = [
-        self.binary,
-        '--processes=2',
-        '-z',
-        '10-11',
-        input_path,
-        output_dir,
-    ]
-    subprocess.check_call(cmd)
+    with tempfile.TemporaryDirectory() as output_dir:
+      cmd = [
+          self.binary,
+          '--processes=2',
+          '-z',
+          '10-11',
+          input_path,
+          output_dir,
+      ]
+      subprocess.check_call(cmd)
 
-    self.assertTrue(
-        os.path.exists(os.path.join(output_dir, '11', '354', '1229.png'))
-    )
-    self.assertTrue(
-        os.path.exists(os.path.join(output_dir, '10', '177', '614.png'))
-    )
+      self.assertTrue(
+          os.path.exists(os.path.join(output_dir, '11', '354', '1229.png'))
+      )
+      self.assertTrue(
+          os.path.exists(os.path.join(output_dir, '10', '177', '614.png'))
+      )
 
   def testMissingInputFailsWithoutUseExceptionsWarning(self):
-    output_dir = self.create_tempdir().full_path
-    missing_path = os.path.join(output_dir, 'does_not_exist.tif')
-    result = subprocess.run(
-        [self.binary, missing_path, output_dir],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    self.assertNotEqual(result.returncode, 0)
-    self.assertNotIn('FutureWarning', result.stderr)
+    with tempfile.TemporaryDirectory() as output_dir:
+      missing_path = os.path.join(output_dir, 'does_not_exist.tif')
+      result = subprocess.run(
+          [self.binary, missing_path, output_dir],
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertNotEqual(result.returncode, 0)
+      self.assertNotIn('FutureWarning', result.stderr)
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

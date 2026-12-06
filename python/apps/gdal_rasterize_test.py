@@ -44,6 +44,7 @@ https://github.com/OSGeo/gdal/blob/master/autotest/utilities/test_gdal_rasterize
 
 import os
 import subprocess
+import unittest
 
 from absl import flags
 from osgeo import gdal
@@ -51,7 +52,6 @@ from osgeo import ogr
 from osgeo import osr
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 from google3.third_party.gdal.autotest2.python.ogr import ogr_util
@@ -101,7 +101,7 @@ class GdalRasterizeTest(gdrivers_util.DriverTestCase):
     self.CheckGeoTransform((477815.53125, 1000.0, 0.0, 4766110.5, 0.0, -1000.0))
     self.CheckBand(1, 3, gdal_type=gdal.GDT_Float64)
 
-  @googletest.skip('Currently fails msan.')
+  @unittest.skip('Currently fails msan.')
   @ogr_util.SkipIfDriverMissing(ogr_util.MAPINFO_DRIVER)
   def testSimplePolygonRasterization(self):
     """This represents upstream test number: test_gdal_rasterize_1."""
@@ -321,4 +321,4 @@ class GdalRasterizeTest(gdrivers_util.DriverTestCase):
 
 
 if __name__ == "__main__":
-  googletest.main()
+  unittest.main()

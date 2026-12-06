@@ -42,12 +42,12 @@ Tests were ported from the upstream file with the help of LLMs.
 from collections.abc import Iterator, Sequence
 import contextlib
 import math
+import unittest
 
 from osgeo import gdal
 from osgeo import ogr
 from osgeo import osr
 
-from google3.testing.pybase import googletest
 from google3.testing.pybase import parameterized
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.ogr import ogr_util
@@ -1879,4 +1879,4 @@ class OgrCsvTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

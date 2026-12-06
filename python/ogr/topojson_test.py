@@ -45,9 +45,10 @@ Tests are numbered to match the autotest test when there is a match.
 
 TODO(schwehr): Use the json module to convert python to json strings.
 """
+import unittest
+
 from osgeo import gdal
 from osgeo import ogr
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.ogr import ogr_util
 
 DRIVER = ogr_util.TOPOJSON_DRIVER
@@ -158,4 +159,4 @@ class OgrTopoJsonTest(ogr_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

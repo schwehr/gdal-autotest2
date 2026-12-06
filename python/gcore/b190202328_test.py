@@ -14,12 +14,12 @@
 
 """Tests for b/190202328."""
 
+import unittest
+
 from osgeo import gdal
 
-from google3.testing.pybase import googletest
 
-
-class B190202328Test(googletest.TestCase):
+class B190202328Test(unittest.TestCase):
 
   def testOpenDriver(self):
     # Fails with Python 3.7?
@@ -29,4 +29,4 @@ class B190202328Test(googletest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

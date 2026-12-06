@@ -29,11 +29,11 @@ Rewrite of the following file:
 https://github.com/OSGeo/gdal/blob/master/autotest/gcore/cog.py
 """
 import struct
+import unittest
 
 from osgeo import gdal
 from osgeo import osr
 
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 from google3.third_party.gdal.swig.python.samples import validate_cloud_optimized_geotiff
@@ -1334,4 +1334,4 @@ class TestCog(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

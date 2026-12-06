@@ -41,7 +41,8 @@ Rewrite of:
 https://github.com/OSGeo/gdal/blob/master/autotest/gcore/histogram.py
 """
 
-from google3.testing.pybase import googletest
+import unittest
+
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
@@ -164,4 +165,4 @@ class HistogramJpegTest(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

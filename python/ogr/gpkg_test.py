@@ -42,7 +42,9 @@ import sys
 import threading
 import time
 from typing import Any
+import unittest
 
+from absl import flags
 import numpy
 from osgeo import gdal
 from osgeo import gdal_array
@@ -50,12 +52,12 @@ from osgeo import ogr
 from osgeo import osr
 import pyarrow
 
-from google3.testing.pybase import googletest
 from google3.testing.pybase import parameterized
 from google3.third_party.gdal.autotest2.python import gdaltest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.ogr import ogr_util
 
+FLAGS = flags.FLAGS
 DRIVER = ogr_util.GPKG_DRIVER
 EXT = '.gpkg'
 
@@ -4946,7 +4948,7 @@ class GpkgTest(parameterized.TestCase, gdaltest.TestCase):
 
   def test_ogr_gpkg_wal(self) -> None:
     ogrinfo_path = os.path.join(
-        googletest.get_default_test_srcdir(),
+        FLAGS.test_srcdir,
         'google3/third_party/gdal/ogrinfo',
     )
     self.assertTrue(
@@ -11673,4 +11675,4 @@ class GpkgTest(parameterized.TestCase, gdaltest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

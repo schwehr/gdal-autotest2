@@ -42,11 +42,11 @@ https://github.com/OSGeo/gdal/blob/master/autotest/gcore/vsifile.py
 """
 
 import os
+import unittest
 
 from absl import flags
 from osgeo import gdal
 from google3.pyglib import file_util
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python import gdaltest
 
 FLAGS = flags.FLAGS
@@ -149,4 +149,4 @@ class VsiFileTest(gdaltest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

@@ -35,11 +35,11 @@
 """Tests for b/203107466."""
 
 import array
+import unittest
 
 from absl import flags
 from osgeo import gdal
 from google3.pyglib.contrib.gpathlib import gpath
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 DRIVER = gdrivers_util.GTIFF_DRIVER
@@ -47,7 +47,7 @@ DRIVER = gdrivers_util.GTIFF_DRIVER
 FLAGS = flags.FLAGS
 
 
-class TiffRewriteTest(googletest.TestCase):
+class TiffRewriteTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -137,4 +137,4 @@ class TiffRewriteTest(googletest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

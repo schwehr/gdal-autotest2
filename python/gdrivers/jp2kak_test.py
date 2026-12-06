@@ -47,10 +47,10 @@ https://github.com/OSGeo/gdal/blob/master/autotest/gdrivers/jp2kak.py
 import glob
 import os
 import platform
+import unittest
 
 from osgeo import gdal
 from osgeo import osr
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 from google3.third_party.gdal.autotest2.python.gdrivers import jp2k_util
 
@@ -247,4 +247,4 @@ class Jp2kakReadTest(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

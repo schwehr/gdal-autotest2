@@ -20,7 +20,8 @@ TODO(schwehr): Add code to gdal to see which available driver name is closest
   to the request driver for when a requested name does not match.
 """
 
-from google3.testing.pybase import googletest
+import unittest
+
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 
@@ -36,4 +37,4 @@ class BadNameTest(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

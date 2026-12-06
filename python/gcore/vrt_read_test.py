@@ -40,12 +40,12 @@ import pathlib
 import struct
 import subprocess
 import sys
+import unittest
 
 import numpy as np
 from osgeo import gdal
 from osgeo import osr
 
-from google3.testing.pybase import googletest
 from google3.testing.pybase import parameterized
 from google3.third_party.gdal.autotest2.python import gdaltest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
@@ -3958,7 +3958,6 @@ class VrtReadTest(parameterized.TestCase, gdaltest.TestCase):
 
 if __name__ == '__main__':
   if len(sys.argv) >= 3 and sys.argv[1] == _SMALL_POOL_CHILD_FLAG:
-    googletest.ThisTestIsUsefulWithoutCallingMain()
     _verify_two_level_vrt_small_pool(pathlib.Path(sys.argv[2]))
   else:
-    googletest.main()
+    unittest.main()

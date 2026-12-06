@@ -13,12 +13,12 @@
 # limitations under the License.
 """Verify the GDAL library version."""
 
+import unittest
+
 from osgeo import gdal
 
-from google3.testing.pybase import googletest
 
-
-class VersionTest(googletest.TestCase):
+class VersionTest(unittest.TestCase):
 
   def testVersionInfo(self):
     # GDAL is at least 3.0, but not yet 4.0.
@@ -32,4 +32,4 @@ class VersionTest(googletest.TestCase):
 
 
 if __name__ == "__main__":
-  googletest.main()
+  unittest.main()

@@ -60,11 +60,11 @@ import math
 import os
 import pathlib
 import struct
+import unittest
 from unittest import mock
 import numpy as np
 from osgeo import gdal
 from osgeo import osr
-from google3.testing.pybase import googletest
 from google3.testing.pybase import parameterized
 from google3.third_party.gdal.autotest2.python import gdaltest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
@@ -9148,4 +9148,4 @@ class TiffWriteTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

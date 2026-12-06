@@ -31,7 +31,7 @@ import unittest
 FLAGS = flags.FLAGS
 
 
-class GigsTest(googletest.TestCase):
+class GigsTest(unittest.TestCase):
 
   def setUp(self):
     self.gie = os.path.join(resources.GetARootDirWithAllResources(),
@@ -49,4 +49,4 @@ class GigsTest(googletest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

@@ -15,16 +15,16 @@
 
 import os
 import subprocess
+import unittest
 
 from absl import flags
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 
 FLAGS = flags.FLAGS
 
 
-class GdalTranslateTest(googletest.TestCase):
+class GdalTranslateTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -70,4 +70,4 @@ class GdalTranslateTest(googletest.TestCase):
 # TODO(schwehr): Add more tests
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

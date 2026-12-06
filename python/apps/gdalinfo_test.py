@@ -16,13 +16,13 @@
 
 import os
 import subprocess
+import unittest
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 
 
-class GdalinfoTest(googletest.TestCase):
+class GdalinfoTest(unittest.TestCase):
 
   def testTiff(self):
     filepath = gcore_util.GetTestFilePath('utmsmall.tif')
@@ -114,4 +114,4 @@ class GdalinfoTest(googletest.TestCase):
 # TODO(schwehr): test_gdalinfo_stac_eo_bands
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

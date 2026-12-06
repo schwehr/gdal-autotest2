@@ -35,16 +35,18 @@ import pathlib
 import re
 import subprocess
 from typing import Any
+import unittest
 
+from absl import flags
 from osgeo import gdal
 from osgeo import ogr
 from osgeo import osr
 
-from google3.testing.pybase import googletest
 from google3.testing.pybase import parameterized
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
+FLAGS = flags.FLAGS
 DRIVER = gdrivers_util.GPKG_DRIVER
 EXT = '.gpkg'
 
@@ -3070,7 +3072,7 @@ class GpkgTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
     self.CheckBand(1, 4672, gdal.GDT_UInt16, None)
 
   def test_gpkg_GeneralCmdLineProcessor(self):
-    srcdir = googletest.get_default_test_srcdir()
+    srcdir = FLAGS.test_srcdir
     gdalinfo_path = os.path.join(srcdir, 'google3/third_party/gdal/gdalinfo')
     ogrinfo_path = os.path.join(srcdir, 'google3/third_party/gdal/ogrinfo')
 
@@ -3544,4 +3546,4 @@ class GpkgTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

@@ -51,11 +51,11 @@ import glob
 import os
 import shutil
 import struct
+import unittest
 from unittest import mock
 
 from osgeo import gdal
 
-from google3.testing.pybase import googletest
 from google3.testing.pybase import parameterized
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
@@ -1692,4 +1692,4 @@ class JpegTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

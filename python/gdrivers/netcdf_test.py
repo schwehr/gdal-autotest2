@@ -55,33 +55,36 @@ import shutil
 import struct
 import subprocess
 import sys
+import unittest
 
+from absl import flags
 import numpy
 from osgeo import gdal
 from osgeo import ogr
 from osgeo import osr
 import psutil
 
-from google3.testing.pybase import googletest
 from google3.testing.pybase import parameterized
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
+FLAGS = flags.FLAGS
 DRIVER = 'netcdf'
 EXT = '.nc'
-NCDUMP_PATH = os.path.join(
-    googletest.get_default_test_srcdir(), 'google3/third_party/netcdf/ncdump'
-)
+
+
+def _ncdump_path() -> str:
+  return os.path.join(FLAGS.test_srcdir, 'google3/third_party/netcdf/ncdump')
 
 
 def netcdf_have_ncdump() -> bool:
   """Returns true if ncdump is available."""
-  return os.path.exists(NCDUMP_PATH)
+  return os.path.exists(_ncdump_path())
 
 
 def netcdf_ncdump(filename: str) -> str:
   """Runs ncdump on the given file and returns the output."""
-  return subprocess.check_output([NCDUMP_PATH, filename]).decode('utf-8')
+  return subprocess.check_output([_ncdump_path(), filename]).decode('utf-8')
 
 
 class NetcdfTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
@@ -6166,4 +6169,4 @@ class NetcdfTest(gdrivers_util.DriverTestCase, parameterized.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

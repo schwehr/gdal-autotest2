@@ -45,9 +45,9 @@ Tests are numbered to match the autotest test when there is a match.
 """
 
 import json
+import unittest
 from osgeo import gdal
 from osgeo import ogr
-from google3.testing.pybase import googletest
 from google3.testing.pybase import parameterized
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.ogr import ogr_util
@@ -719,4 +719,4 @@ class OgrEsriJsonTest(ogr_util.DriverTestCase, parameterized.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

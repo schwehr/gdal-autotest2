@@ -41,8 +41,9 @@ Rewrite of
 https://github.com/OSGeo/gdal/blob/master/autotest/gcore/gcps2geotransform.py
 """
 
+import unittest
+
 from osgeo import gdal
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python import gdaltest
 
 
@@ -174,4 +175,4 @@ class Gcps2Gt(gdaltest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

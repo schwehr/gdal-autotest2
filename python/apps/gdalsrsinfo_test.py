@@ -18,12 +18,12 @@ https://github.com/OSGeo/gdal/blob/master/autotest/utilities/test_gdalsrsinfo.py
 
 import os
 import subprocess
+import unittest
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 
 
-class GdalSrsInfoTest(googletest.TestCase):
+class GdalSrsInfoTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -90,4 +90,4 @@ class GdalSrsInfoTest(googletest.TestCase):
 # TODO(schwehr): Add more tests
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

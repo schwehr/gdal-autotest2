@@ -15,8 +15,8 @@
 """Tests for gcore_util.py."""
 
 import os
+import unittest
 
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python import gdaltest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 
@@ -34,4 +34,4 @@ class GcoreDataTest(gdaltest.TestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

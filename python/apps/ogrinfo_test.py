@@ -44,15 +44,16 @@ https://github.com/OSGeo/gdal/blob/master/autotest/pyscripts/test_ogrinfo_py.py
 import os
 import re
 import subprocess
+import tempfile
+import unittest
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.ogr import ogr_util
 
 
 
-class OgrinfoTest(googletest.TestCase):
+class OgrinfoTest(unittest.TestCase):
 
   def setUp(self):
     self.ogrinfo = os.path.join(
@@ -194,20 +195,21 @@ class OgrinfoTest(googletest.TestCase):
   def testRFC41Support(self):
     """This represents upstream test number: test_ogrinfo_py_22."""
 
-    outputpath = os.path.join(self.create_tempdir(), 'test_ogrinfo_22.csv')
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      outputpath = os.path.join(tmp_dir, 'test_ogrinfo_22.csv')
 
-    with open(outputpath, 'w') as f:
-      f.write('_WKTgeom1_EPSG_4326,_WKTgeom2_EPSG_32631\n')
-      f.write('"POINT(1 2)","POINT(3 4)"\n')
+      with open(outputpath, 'w') as f:
+        f.write('_WKTgeom1_EPSG_4326,_WKTgeom2_EPSG_32631\n')
+        f.write('"POINT(1 2)","POINT(3 4)"\n')
 
-    cmd = [self.ogrinfo, outputpath]
-    result = subprocess.check_output(cmd).decode()
-    self.assertIn('1: test_ogrinfo_22 (Unknown (any), Unknown (any))', result)
+      cmd = [self.ogrinfo, outputpath]
+      result = subprocess.check_output(cmd).decode()
+      self.assertIn('1: test_ogrinfo_22 (Unknown (any), Unknown (any))', result)
 
-    cmd = [self.ogrinfo, '-al', outputpath]
-    result = subprocess.check_output(cmd).decode()
-    self.assertMultiLineEqual(
-        f"""INFO: Open of `{outputpath}'
+      cmd = [self.ogrinfo, '-al', outputpath]
+      result = subprocess.check_output(cmd).decode()
+      self.assertMultiLineEqual(
+          f"""INFO: Open of `{outputpath}'
       using driver `CSV' successful.
 
 Layer name: test_ogrinfo_22
@@ -305,34 +307,35 @@ OGRFeature(test_ogrinfo_22):1
   geom__WKTgeom2_EPSG_32631 = POINT (3 4)
 
 """,
-        result,
-    )
+          result,
+      )
 
   def testRFC41SupportWithGeomField(self):
     """This represents upstream test number: test_ogrinfo_py_23."""
 
-    outputpath = os.path.join(self.create_tempdir(), 'test_ogrinfo_23.csv')
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      outputpath = os.path.join(tmp_dir, 'test_ogrinfo_23.csv')
 
-    with open(outputpath, 'w') as f:
-      f.write('_WKTgeom1_EPSG_4326,_WKTgeom2_EPSG_32631\n')
-      f.write('"POINT(1 2)","POINT(3 4)"\n')
-      f.write('"POINT(3 4)","POINT(1 2)"\n')
+      with open(outputpath, 'w') as f:
+        f.write('_WKTgeom1_EPSG_4326,_WKTgeom2_EPSG_32631\n')
+        f.write('"POINT(1 2)","POINT(3 4)"\n')
+        f.write('"POINT(3 4)","POINT(1 2)"\n')
 
-    cmd = [
-        self.ogrinfo,
-        '-al',
-        outputpath,
-        '-spat',
-        '1',
-        '2',
-        '1',
-        '2',
-        '-geomfield',
-        'geom__WKTgeom2_EPSG_32631',
-    ]
-    result = subprocess.check_output(cmd).decode()
-    self.assertMultiLineEqual(
-        f"""INFO: Open of `{outputpath}'
+      cmd = [
+          self.ogrinfo,
+          '-al',
+          outputpath,
+          '-spat',
+          '1',
+          '2',
+          '1',
+          '2',
+          '-geomfield',
+          'geom__WKTgeom2_EPSG_32631',
+      ]
+      result = subprocess.check_output(cmd).decode()
+      self.assertMultiLineEqual(
+          f"""INFO: Open of `{outputpath}'
       using driver `CSV' successful.
 
 Layer name: test_ogrinfo_23
@@ -430,9 +433,9 @@ OGRFeature(test_ogrinfo_23):2
   geom__WKTgeom2_EPSG_32631 = POINT (1 2)
 
 """,
-        result,
-    )
+          result,
+      )
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

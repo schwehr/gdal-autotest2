@@ -2,16 +2,16 @@
 
 import os
 import subprocess
+import unittest
 
 from absl import flags
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 
 FLAGS = flags.FLAGS
 
 
-class KduRenderTest(googletest.TestCase):
+class KduRenderTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -46,4 +46,4 @@ class KduRenderTest(googletest.TestCase):
 # TODO(b/309473610): Add more tests
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

@@ -15,9 +15,9 @@
 """Test HDF4 grids."""
 import glob
 import os
+import unittest
 
 from osgeo import gdal
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 DRIVER_BASE = gdrivers_util.HDF4_DRIVER
@@ -110,4 +110,4 @@ class Hdf4Test(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

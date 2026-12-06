@@ -22,13 +22,13 @@ See also:
 import os
 import shutil
 import subprocess
+import unittest
 
 from absl import flags
 import numpy
 from osgeo import gdal
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 from google3.third_party.gdal.autotest2.python.gcore import gcore_util
 from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
@@ -232,4 +232,4 @@ class GdalAddoTest(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()

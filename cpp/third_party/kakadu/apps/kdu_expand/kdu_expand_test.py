@@ -2,16 +2,16 @@
 
 import os
 import subprocess
+import unittest
 
 from absl import flags
 
 from google3.pyglib import resources
-from google3.testing.pybase import googletest
 
 FLAGS = flags.FLAGS
 
 
-class KduExpandTest(googletest.TestCase):
+class KduExpandTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -49,4 +49,4 @@ class KduExpandTest(googletest.TestCase):
 # TODO(b/309473610): Add more tests
 
 if __name__ == '__main__':
-  googletest.main()
+  unittest.main()
