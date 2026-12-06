@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Tests degrib myerror.c.
+// Tests degrib myerror.cpp.
 //
-// https://trac.osgeo.org/gdal/browser/trunk/gdal/frmts/grib/degrib/degrib/myerror.c
+// https://github.com/OSGeo/gdal/blob/master/frmts/grib/degrib/degrib/myerror.cpp
 //
 // See also:
 //   https://www.weather.gov/mdl/degrib_home
@@ -24,14 +24,19 @@
 #include "third_party/gdal/frmts/grib/degrib/degrib/myerror.h"
 
 #include <cstdlib>
+#include <memory>
 
 #include "testing/base/public/gunit.h"
+#include "third_party/gdal/autotest2/cpp/util/cpl_memory.h"
 
+namespace autotest2 {
 namespace {
+
+using UniqueCString = std::unique_ptr<char, FreeDeleter>;
 
 TEST(MyErrorTest, MallocSprintf) {
   // Anything pointed to by ptr will be leaked inside mallocSprintf.
-  char *ptr = nullptr;
+  char* ptr = nullptr;
   mallocSprintf(&ptr, "a");
   ASSERT_NE(nullptr, ptr);
   EXPECT_STREQ("a", ptr);
@@ -48,7 +53,7 @@ TEST(MyErrorTest, MallocSprintf) {
 
 TEST(MyErrorTest, ReallocSprintf) {
   // Anything pointed to by ptr will be leaked inside mallocSprintf.
-  char *ptr = nullptr;
+  char* ptr = nullptr;
   reallocSprintf(&ptr, "a");
   ASSERT_NE(nullptr, ptr);
   EXPECT_STREQ("a", ptr);
@@ -68,7 +73,7 @@ TEST(MyErrorTest, ReallocSprintf) {
 }
 
 TEST(MyErrorTest, ErrSprintf) {
-  char *msg = errSprintf(nullptr);
+  char* msg = errSprintf(nullptr);
   ASSERT_EQ(nullptr, msg);
 
   EXPECT_EQ(nullptr, errSprintf("a"));
@@ -90,10 +95,68 @@ TEST(MyErrorTest, PreErrSprintf) {
   preErrSprintf(nullptr);  // noop.
   errSprintf("b");
   preErrSprintf("%0.1f", 1.2);
-  char *msg = errSprintf(nullptr);
+  char* msg = errSprintf(nullptr);
   ASSERT_NE(nullptr, msg);
   EXPECT_STREQ("1.2ab", msg);
   free(msg);
+}
+
+TEST(MyErrorTest, FormatSpecifiersAndEdgeCases) {
+  // %ld and %Ld are omitted because upstream myerror.cpp passes
+  // va_arg(ap, sInt4) to snprintf, which is UB on LP64.
+  char* raw = nullptr;
+  mallocSprintf(&raw, "d=%03d h=%hd", 5, -7);
+  UniqueCString out(raw);
+  ASSERT_NE(out, nullptr);
+  EXPECT_STREQ("d=005 h=-7", out.get());
+
+  raw = nullptr;
+  mallocSprintf(&raw, "e=%.1e g=%g c=%c", 125.0, 3.25, 'Z');
+  out.reset(raw);
+  ASSERT_NE(out, nullptr);
+  EXPECT_STREQ("e=1.2e+02 g=3.25 c=Z", out.get());
+
+  // %S joins a NULL-terminated array of C strings with commas, or writes
+  // nothing for an empty array.
+  char s1[] = "one";
+  char s2[] = "two";
+  char* list[] = {s1, s2, nullptr};
+  char* empty[] = {nullptr};
+  raw = nullptr;
+  mallocSprintf(&raw, "[%S][%S]", list, empty);
+  out.reset(raw);
+  ASSERT_NE(out, nullptr);
+  EXPECT_STREQ("[one,two][]", out.get());
+
+  // Width modifier on %s/%S falls through to unknown specifier handling; other
+  // unknown specifiers and trailing incomplete '%' are handled without
+  // crashing.
+  raw = nullptr;
+  mallocSprintf(&raw, "%02s %02S %z");
+  out.reset(raw);
+  ASSERT_NE(out, nullptr);
+  EXPECT_STREQ("02s 02S z", out.get());
+
+  raw = nullptr;
+  mallocSprintf(&raw, "tail%12");
+  out.reset(raw);
+  ASSERT_NE(out, nullptr);
+  EXPECT_STREQ("tail12", out.get());
+
+  // Format specifier longer than internal format[20] buffer is copied verbatim.
+  raw = nullptr;
+  mallocSprintf(&raw, "%012345678901234567d");
+  out.reset(raw);
+  ASSERT_NE(out, nullptr);
+  EXPECT_STREQ("%012345678901234567d", out.get());
+
+  // Realloc with leading '%' and appending onto non-null buffer.
+  raw = nullptr;
+  reallocSprintf(&raw, "%s-%d", "k", 5);
+  reallocSprintf(&raw, ":%g", 2.5);
+  out.reset(raw);
+  ASSERT_NE(out, nullptr);
+  EXPECT_STREQ("k-5:2.5", out.get());
 }
 
 #ifdef unused_by_GDAL
@@ -108,7 +171,7 @@ TEST(MyErrorTest, MyWarnRet) {
   EXPECT_FALSE(myWarnNotEmpty());
   EXPECT_EQ(kNoWarnings, myWarnLevel());
 
-  char *msg = nullptr;
+  char* msg = nullptr;
   EXPECT_EQ(kNoWarnings, myWarnClear(&msg, 0));
   ASSERT_EQ(nullptr, msg);
 
@@ -146,3 +209,4 @@ TEST(MyErrorTest, MyWarnRet) {
 #endif  // unused_by_GDAL
 
 }  // namespace
+}  // namespace autotest2
