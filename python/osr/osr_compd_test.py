@@ -1,12 +1,10 @@
-#!/usr/bin/env python
-
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -40,40 +38,40 @@
 
 Rewrite of
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/osr/osr_compd.py
+https://github.com/OSGeo/gdal/blob/master/autotest/osr/osr_compd.py
 """
 
 import unittest
 
-
 from osgeo import osr
-import unittest
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
 
 # For test 1 and 2.
 COMPD_WKT = (
     'COMPD_CS["OSGB36 / British National Grid + ODN",PROJCS["OSGB 1936 / '
     'British National Grid",GEOGCS["OSGB 1936",DATUM["OSGB_1936",'
-    'SPHEROID["Airy 1830",6377563.396,299.3249646,AUTHORITY["EPSG",7001]],'
-    'TOWGS84[375,-111,431,0,0,0,0],AUTHORITY["EPSG",6277]],PRIMEM["Greenwich",'
-    '0,AUTHORITY["EPSG",8901]],UNIT["DMSH",0.0174532925199433,AUTHORITY["EPSG",'
-    '9108]],AXIS["Lat",NORTH],AXIS["Long",EAST],AUTHORITY["EPSG",4277]],'
+    'SPHEROID["Airy 1830",6377563.396,299.3249646,AUTHORITY["EPSG","7001"]],'
+    'TOWGS84[375,-111,431,0,0,0,0],AUTHORITY["EPSG","6277"]],PRIMEM["Greenwich",'
+    '0,AUTHORITY["EPSG","8901"]],UNIT["DMSH",0.0174532925199433,AUTHORITY["EPSG",'
+    '"9108"]],AXIS["Lat",NORTH],AXIS["Long",EAST],AUTHORITY["EPSG","4277"]],'
     'PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",49],'
     'PARAMETER["central_meridian",-2],PARAMETER["scale_factor",0.999601272],'
     'PARAMETER["false_easting",400000],PARAMETER["false_northing",-100000],'
-    'UNIT["metre_1",1,AUTHORITY["EPSG",9001]],AXIS["E",EAST],AXIS["N",NORTH],'
-    'AUTHORITY["EPSG",27700]],VERT_CS["Newlyn",VERT_DATUM["Ordnance Datum '
-    'Newlyn",2005,AUTHORITY["EPSG",5101]],UNIT["metre_2",1,AUTHORITY["EPSG",'
-    '9001]],AXIS["Up",UP],AUTHORITY["EPSG",5701]],AUTHORITY["EPSG",7405]]'
+    'UNIT["metre_1",1,AUTHORITY["EPSG","9001"]],AXIS["E",EAST],AXIS["N",NORTH],'
+    'AUTHORITY["EPSG","27700"]],VERT_CS["Newlyn",VERT_DATUM["Ordnance Datum '
+    'Newlyn",2005,AUTHORITY["EPSG","5101"]],UNIT["metre_2",1,AUTHORITY["EPSG",'
+    '"9001"]],AXIS["Up",UP],AUTHORITY["EPSG","5701"]],AUTHORITY["EPSG","7405"]]'
 )
 
 
-class OsrCompd(unittest.TestCase):
+class OsrCompd(gdaltest.TestCase):
 
   def CheckSrsAgainstWkt(self, srs, expected_wkt):
     self.assertEqual(srs.Validate(), 0)
     srs_expected = osr.SpatialReference()
     srs_expected.ImportFromWkt(expected_wkt)
-    self.assertTrue(srs.IsSame(srs_expected))
+    self.assertIsSame(srs, srs_expected)
     wkt = srs.ExportToPrettyWkt()
     self.assertEqual(wkt, expected_wkt)
 
@@ -88,7 +86,7 @@ class OsrCompd(unittest.TestCase):
     expected_proj4 = (
         '+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.999601272 +x_0=400000 '
         '+y_0=-100000 +ellps=airy +towgs84=375,-111,431,0,0,0,0 '
-        '+units=m +vunits=m +no_defs '
+        '+units=m +vunits=m +no_defs'
         )
 
     result_proj4 = srs.ExportToProj4()
@@ -278,4 +276,4 @@ class OsrCompd(unittest.TestCase):
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

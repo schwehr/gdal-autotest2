@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -36,20 +35,18 @@
 
 Rewrite of
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/osr/osr_pci.py
+https://github.com/OSGeo/gdal/blob/master/autotest/osr/osr_pci.py
 """
 
-import unittest
-
-
 from osgeo import osr
-import unittest
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
 
-# pylint:disable=bad-whitespace
+# pylint:disable-next=bad-whitespace
 PRJ_PARMS_EMPTY = (0, ) * 17
 
 
-class OsrPci(unittest.TestCase):
+class OsrPci(gdaltest.TestCase):
 
   def testPci01ImportFromPci(self):
     prj_parms = (0, 0, 45., 54.5, 47., 62., 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -80,7 +77,7 @@ class OsrPci(unittest.TestCase):
         '    PARAMETER["false_northing",0],'
         '    UNIT["Meter",1]]'
     )
-    self.assertTrue(srs.IsSame(expected_srs))
+    self.assertIsSame(srs, expected_srs)
 
     pci_parms = srs.ExportToPCI()
     self.assertEqual(pci_parms[0], 'EC          E015')
@@ -118,26 +115,27 @@ class OsrPci(unittest.TestCase):
     self.assertAlmostEqual(parms[5], 33.62529003)
 
   def testPci03Mgrs(self):
-    # http://trac.osgeo.org/gdal/ticket/3379
+    # https://trac.osgeo.org/gdal/ticket/3379
     srs = osr.SpatialReference()
     srs.ImportFromPCI('UTM    13   D000', 'METRE', PRJ_PARMS_EMPTY)
-    self.assertIn('13, Northern Hemi', srs.ExportToWkt())
+    self.assertIn('PARAMETER["false_northing",0]', srs.ExportToWkt())
 
     srs = osr.SpatialReference()
     srs.ImportFromPCI('UTM    13 G D000', 'METRE', PRJ_PARMS_EMPTY)
 
-    self.assertIn('13, Southern Hemi', srs.ExportToWkt())
+    self.assertIn('PARAMETER["false_northing",10000000]', srs.ExportToWkt())
 
     srs = osr.SpatialReference()
     srs.ImportFromPCI('UTM    13 X D000', 'METRE',  PRJ_PARMS_EMPTY)
 
-    self.assertIn('13, Northern Hemi', srs.ExportToWkt())
+    self.assertIn('PARAMETER["false_northing",0]', srs.ExportToWkt())
 
   def testPci04DatumFromPciDatumTxt(self):
     srs = osr.SpatialReference()
     srs.ImportFromPCI('LONG/LAT    D506', 'DEGREE', PRJ_PARMS_EMPTY)
 
-    expected_srs = osr.SpatialReference(
+    expected_srs = osr.SpatialReference()
+    expected_srs.ImportFromWkt(
         'GEOGCS["Rijksdriehoeks Datum",'
         '    DATUM["Rijksdriehoeks Datum",'
         '        SPHEROID["Bessel 1841",6377397.155,299.1528128,'
@@ -145,9 +143,8 @@ class OsrPci(unittest.TestCase):
         '        TOWGS84[565.04,49.91,465.84,0.4094,-0.3597,1.8685,'
         '4.077200000063286]],'
         '    PRIMEM["Greenwich",0],'
-        '    UNIT["degree",0.0174532925199433]]'
-    )
-    self.assertTrue(srs.IsSame(expected_srs))
+        '    UNIT["degree",0.0174532925199433]]')
+    self.assertIsSame(srs, expected_srs)
 
     pci_parms = srs.ExportToPCI()
     self.assertEqual(pci_parms[0], 'LONG/LAT    D506')
@@ -165,7 +162,7 @@ class OsrPci(unittest.TestCase):
         '    PRIMEM["Greenwich",0],'
         '    UNIT["degree",0.0174532925199433]]'
     )
-    self.assertTrue(srs.IsSame(expected_srs))
+    self.assertIsSame(srs, expected_srs)
 
     pci_parms = srs.ExportToPCI()
     self.assertEqual(pci_parms[0], 'LONG/LAT    E224')
@@ -181,15 +178,14 @@ class OsrPci(unittest.TestCase):
         '    DATUM["Australian_Geodetic_Datum_1984",'
         '        SPHEROID["Australian National Spheroid",6378160,298.25,'
         '            AUTHORITY["EPSG","7003"]],'
-        '        TOWGS84[-134,-48,149,0,0,0,0],'
+        '        TOWGS84[-117.763,-51.51,139.061,0.292,0.443,0.277,-0.191],'
         '        AUTHORITY["EPSG","6203"]],'
         '    PRIMEM["Greenwich",0,'
         '        AUTHORITY["EPSG","8901"]],'
         '    UNIT["degree",0.0174532925199433,'
         '        AUTHORITY["EPSG","9122"]],'
-        '    AUTHORITY["EPSG","4203"]]'
-    )
-    self.assertTrue(srs.IsSame(expected_srs))
+        '    AUTHORITY["EPSG","4203"]]')
+    self.assertIsSame(srs, expected_srs)
 
     pci_parms = srs.ExportToPCI()
     self.assertEqual(pci_parms[0], 'LONG/LAT    D030')
@@ -215,4 +211,4 @@ class OsrPci(unittest.TestCase):
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

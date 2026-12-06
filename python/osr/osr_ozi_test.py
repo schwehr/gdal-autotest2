@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -39,16 +38,14 @@
 
 Rewrite of
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/osr/osr_ozi.py
+https://github.com/OSGeo/gdal/blob/master/autotest/osr/osr_ozi.py
 """
-import unittest
-
-
 from osgeo import osr
-import unittest
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
 
 
-class OsrOzi(unittest.TestCase):
+class OsrOzi(gdaltest.TestCase):
 
   def testOzi01Wgs84(self):
     srs = osr.SpatialReference()
@@ -81,7 +78,7 @@ class OsrOzi(unittest.TestCase):
         '    PARAMETER["false_northing",0],'
         '    UNIT["Meter",1]]')
 
-    self.assertTrue(srs.IsSame(expected_srs))
+    self.assertIsSame(srs, expected_srs)
 
   def testOzi02Epsg4301(self):
     srs = osr.SpatialReference()
@@ -94,7 +91,7 @@ class OsrOzi(unittest.TestCase):
     expected_srs = osr.SpatialReference()
     expected_srs.ImportFromEPSG(4301)
 
-    self.assertTrue(srs.IsSame(expected_srs))
+    self.assertIsSame(srs, expected_srs)
 
   def testOzi03UnknownEpsg(self):
     srs = osr.SpatialReference()
@@ -112,7 +109,7 @@ class OsrOzi(unittest.TestCase):
         '    PRIMEM["Greenwich",0],'
         '    UNIT["degree",0.0174532925199433]]')
 
-    self.assertTrue(srs.IsSame(expected_srs))
+    self.assertIsSame(srs, expected_srs)
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

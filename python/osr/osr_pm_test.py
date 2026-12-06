@@ -1,5 +1,3 @@
-#!/usr/bin/env python
-
 # Copyright (c) 2003, Frank Warmerdam <warmerdam@pobox.com>
 #
 # Permission is hereby granted, free of charge, to any person obtaining a
@@ -24,23 +22,22 @@
 
 Rewrite of
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/osr/osr_pm.py
+https://github.com/OSGeo/gdal/blob/master/autotest/osr/osr_pm.py
 """
-import unittest
-
 
 from osgeo import osr
-import unittest
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
 
 
-class OsrPm(unittest.TestCase):
+class OsrPm(gdaltest.TestCase):
 
   def testPm01PrimeAndCentralMeridianEpsg27572(self):
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(27572)
 
     # Prime meridian in Paris, France.
-    # http://spatialreference.org/ref/epsg/27572/
+    # https://spatialreference.org/ref/epsg/27572/
     self.assertAlmostEqual(float(srs.GetAttrValue('PRIMEM', 1)), 2.33722917)
     self.assertAlmostEqual(srs.GetProjParm(osr.SRS_PP_CENTRAL_MERIDIAN), 0)
 
@@ -61,4 +58,4 @@ class OsrPm(unittest.TestCase):
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

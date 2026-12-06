@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2017 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,16 +14,12 @@
 
 """Tests for osr_util.py."""
 
-import os
-import unittest
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
+from google3.third_party.gdal.autotest2.python.osr import osr_util
 
-from gdal.autotest2.osr import osr_util
 
-
-class OsrUtilTest(unittest.TestCase):
-
-  def setUp(self):
-    super(OsrUtilTest, self).setUp()
+class OsrUtilTest(gdaltest.TestCase):
 
   def testHaveProj4(self):
     # The world without Proj.4 is just not worth dealing with.
@@ -32,4 +27,4 @@ class OsrUtilTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -36,22 +35,22 @@
 
 Rewrite of
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/osr/osr_erm.py
+https://github.com/OSGeo/gdal/blob/master/autotest/osr/osr_erm.py
 """
 
 import unittest
 
-
 from osgeo import osr
-import unittest
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
 
 
-class OsrErm(unittest.TestCase):
+class OsrErm(gdaltest.TestCase):
 
   # TODO(schwehr): Broken test.
   @unittest.skip('Fix this test')
   def testErm01SphericalInverseFlattening(self):
-    # http://trac.osgeo.org/gdal/ticket/3787
+    # https://trac.osgeo.org/gdal/ticket/3787
     # Spherical datums should have inverse flattening parameter 0, not 1.
     for datum in ['SPHERE', 'SPHERE2', 'USSPHERE']:
       srs = osr.SpatialReference()
@@ -60,15 +59,15 @@ class OsrErm(unittest.TestCase):
       self.assertEqual(srs.GetInvFlattening(), 0)
 
   def testErm02UnsupportedSrsesTranslatedFromEpsgColonN(self):
-    # http://trac.osgeo.org/gdal/ticket/3955
+    # https://trac.osgeo.org/gdal/ticket/3955
     srs = osr.SpatialReference()
     self.assertEqual(srs.ImportFromERM('EPSG:3395', 'EPSG:3395', 'METRE'), 0)
 
     srs2 = osr.SpatialReference()
     srs2.SetFromUserInput('EPSG:3395')
 
-    self.assertTrue(srs2.IsSame(srs))
+    self.assertIsSame(srs2, srs)
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

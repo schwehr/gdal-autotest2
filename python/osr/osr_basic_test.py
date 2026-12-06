@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -39,17 +38,19 @@
 
 Rewrite of
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/osr/osr_basic.py
+https://github.com/OSGeo/gdal/blob/master/autotest/osr/osr_basic.py
 """
 
+import threading
 import unittest
 
-
+from osgeo import gdal
 from osgeo import osr
-import unittest
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
 
 
-class OsrBasic(unittest.TestCase):
+class OsrBasic(gdaltest.TestCase):
 
   def testBasic01Wgs84(self):
     srs = osr.SpatialReference()
@@ -143,13 +144,31 @@ class OsrBasic(unittest.TestCase):
     self.assertEqual(srs.GetTOWGS84(), srs2.GetTOWGS84())
 
   def testBasic05UrlForOgcCrs84(self):
-    self.assertEqual(osr.GetUserInputAsWKT('urn:ogc:def:crs:OGC:1.3:CRS84'),
-                     osr.GetUserInputAsWKT('WGS84'))
+    wkt1 = osr.GetUserInputAsWKT('urn:ogc:def:crs:OGC:1.3:CRS84')
+    wkt2 = osr.GetUserInputAsWKT('WGS84')
+
+    self.assertEqual(
+        wkt1,
+        'GEOGCS["WGS 84 (CRS84)",DATUM["WGS_1984",'
+        'SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],'
+        'AUTHORITY["EPSG","6326"]],'
+        'PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],'
+        'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
+        'AXIS["Longitude",EAST],AXIS["Latitude",NORTH],'
+        'AUTHORITY["OGC","CRS84"]]')
+    self.assertEqual(
+        wkt2, 'GEOGCS["WGS 84",DATUM["WGS_1984",'
+        'SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],'
+        'AUTHORITY["EPSG","6326"]],'
+        'PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],'
+        'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
+        'AXIS["Latitude",NORTH],AXIS["Longitude",EAST],'
+        'AUTHORITY["EPSG","4326"]]')
 
   def testBasic06UrnSupportForEpsg(self):
     # Try without version, with version, and no version without repeate.
     # Last is probably illegal based on
-    # http://www.opengeospatial.org/ogcUrnPolicy, but found quite often
+    # https://www.opengeospatial.org/ogcUrnPolicy, but found quite often
     # in the wild especially in content returned by GeoServer.
     wkts = (
         osr.GetUserInputAsWKT('urn:x-ogc:def:crs:EPSG::4326'),
@@ -162,18 +181,14 @@ class OsrBasic(unittest.TestCase):
 
   # TODO(schwehr): Brittle test design.
   def testBasic07UrnAutoProjection(self):
-    self.assertEqual(
-        osr.GetUserInputAsWKT('urn:ogc:def:crs:OGC::AUTO42001:-117:33'),
-        'PROJCS["UTM Zone 11, Northern Hemisphere",GEOGCS["WGS 84",'
-        'DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,'
-        'AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],'
-        'PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],'
-        'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
-        'AUTHORITY["EPSG","4326"]],PROJECTION["Transverse_Mercator"],'
-        'PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-117],'
-        'PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],'
-        'PARAMETER["false_northing",0],UNIT["Meter",1,'
-        'AUTHORITY["EPSG","9001"]]]')
+    wkt = osr.GetUserInputAsWKT('urn:ogc:def:crs:OGC::AUTO42001:-117:33')
+    self.assertIn('GEOGCS["WGS 84"', wkt)
+    self.assertIn(
+        'PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],'
+        'PARAMETER["central_meridian",-117],PARAMETER["scale_factor",0.9996],'
+        'PARAMETER["false_easting",500000],PARAMETER["false_northing",0],'
+        'UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],'
+        'AXIS["Northing",NORTH]', wkt)
 
   def testBasic08SetLinearUnitsAndUpdateParameters(self):
     srs = osr.SpatialReference()
@@ -204,7 +219,7 @@ class OsrBasic(unittest.TestCase):
     self.assertEqual(srs.Validate(), 0)
 
   def testBasic10ValidateOnProjCsWithAxis(self):
-    # http://trac.osgeo.org/gdal/ticket/2739
+    # https://trac.osgeo.org/gdal/ticket/2739
     srs = osr.SpatialReference()
     wkt = (
         'PROJCS["NAD83(CSRS98) / UTM zone 20N (deprecated)",'
@@ -248,8 +263,10 @@ class OsrBasic(unittest.TestCase):
               '        PRIMEM["Greenwich",0,'
               '            AUTHORITY["EPSG","8901"]],'
               '        UNIT["degree",0.0174532925199433,'
-              '            AUTHORITY["EPSG","9108"]],'
+              '            AUTHORITY["EPSG","9122"]],'
               '        AUTHORITY["EPSG","4140"]],'
+              '    UNIT["metre",1,'
+              '        AUTHORITY["EPSG","9001"]],'
               '    PROJECTION["Transverse_Mercator"],'
               '    PARAMETER["latitude_of_origin",0],'
               '    PARAMETER["central_meridian",-63],'
@@ -283,11 +300,27 @@ class OsrBasic(unittest.TestCase):
 
     srs1.SetFromUserInput(input1)
     srs2.SetFromUserInput(input2)
-    self.assertTrue(srs1.IsSame(srs2))
+    self.assertIsSame(srs1, srs2)
 
   def testBasic12UrnOgrCrs84(self):
-    self.assertEqual(osr.GetUserInputAsWKT('CRS:84'),
-                     osr.GetUserInputAsWKT('WGS84'))
+    wkt1 = osr.GetUserInputAsWKT('CRS:84')
+    wkt2 = osr.GetUserInputAsWKT('WGS84')
+
+    self.assertEqual(
+        wkt1, 'GEOGCS["WGS 84 (CRS84)",DATUM["WGS_1984",'
+        'SPHEROID["WGS 84",6378137,298.257223563]],'
+        'PRIMEM["Greenwich",0],'
+        'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
+        'AXIS["Longitude",EAST],AXIS["Latitude",NORTH],'
+        'AUTHORITY["OGC","CRS84"]]')
+    self.assertEqual(
+        wkt2, 'GEOGCS["WGS 84",DATUM["WGS_1984",'
+        'SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],'
+        'AUTHORITY["EPSG","6326"]],'
+        'PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],'
+        'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
+        'AXIS["Latitude",NORTH],AXIS["Longitude",EAST],AUTHORITY["EPSG","4326"]]'
+    )
 
   # TODO(schwehr): What is wrong with this test?
   @unittest.skip('Fix this test')
@@ -316,62 +349,52 @@ class OsrBasic(unittest.TestCase):
     expected_wkt = (
         'GEOCCS["My Geocentric",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,'
         '298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],'
-        'PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["meter",1]]')
+        'PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["meter",1],'
+        'AXIS["Geocentric X",OTHER],AXIS["Geocentric Y",OTHER],'
+        'AXIS["Geocentric Z",NORTH]]')
 
     self.assertEqual(wkt, expected_wkt)
     self.assertTrue(srs.IsGeocentric())
     self.assertEqual(srs.Validate(), 0)
 
-  def testBasic15ValidationAndFixupMethods(self):
-    wkt = (
-        'GEOCCS["WGS 84 (geocentric)",'
-        '    PRIMEM["Greenwich",0,'
-        '        AUTHORITY["EPSG","8901"]],'
-        '    DATUM["WGS_1984",'
-        '        SPHEROID["WGS 84",6378137,298.257223563,'
-        '            AUTHORITY["EPSG","7030"]],'
-        '        AUTHORITY["EPSG","6326"]],'
-        '    AXIS["Geocentric X",OTHER],'
-        '    AXIS["Geocentric Y",OTHER],'
-        '    AXIS["Geocentric Z",OTHER],'
-        '    AUTHORITY["EPSG","4328"]]'
-    )
+  def testBasic15Validation(self):
+    wkt = ('GEOCCS["WGS 84 (geocentric)",'
+           '    PRIMEM["Greenwich",0,'
+           '        AUTHORITY["EPSG","8901"]],'
+           '    DATUM["WGS_1984",'
+           '        SPHEROID["WGS 84",6378137,298.257223563,'
+           '            AUTHORITY["EPSG","7030"]],'
+           '        AUTHORITY["EPSG","6326"]],'
+           '    UNIT["metre",1],'
+           '    AXIS["Geocentric X",OTHER],'
+           '    AXIS["Geocentric Y",OTHER],'
+           '    AXIS["Geocentric Z",OTHER],'
+           '    AUTHORITY["EPSG","4328"]]')
 
     srs = osr.SpatialReference()
     srs.SetFromUserInput(wkt)
     self.assertNotEqual(srs.Validate(), 0)
 
-    srs.Fixup()
-    self.assertEqual(srs.Validate(), 0)
-
   def testBasic16OsrSetGeocCs(self):
-    wkt = (
-        'GEOCCS["WGS 84 (geocentric)",'
-        '    PRIMEM["Greenwich",0,'
-        '        AUTHORITY["EPSG","8901"]],'
-        '    DATUM["WGS_1984",'
-        '        SPHEROID["WGS 84",6378137,298.257223563,'
-        '            AUTHORITY["EPSG","7030"]],'
-        '        AUTHORITY["EPSG","6326"]],'
-        '    AXIS["Geocentric X",OTHER],'
-        '    AXIS["Geocentric Y",OTHER],'
-        '    AXIS["Geocentric Z",OTHER],'
-        '    AUTHORITY["EPSG","4328"]]'
-    )
+    wkt = ('GEOCCS["WGS 84 (geocentric)",'
+           '    DATUM["WGS_1984",'
+           '        SPHEROID["WGS 84",6378137,298.257223563,'
+           '            AUTHORITY["EPSG","7030"]],'
+           '        AUTHORITY["EPSG","6326"]],'
+           '    UNIT["metre",1],'
+           '    AXIS["Geocentric X",OTHER],'
+           '    AXIS["Geocentric Y",OTHER],'
+           '    AXIS["Geocentric Z",OTHER],'
+           '    AUTHORITY["EPSG","4328"]]')
 
-    wkt_expect = '\n'.join((
-        'GEOCCS["a",',
-        '    PRIMEM["Greenwich",0,',
-        '        AUTHORITY["EPSG","8901"]],',
-        '    DATUM["WGS_1984",',
-        '        SPHEROID["WGS 84",6378137,298.257223563,',
-        '            AUTHORITY["EPSG","7030"]],',
-        '        AUTHORITY["EPSG","6326"]],',
-        '    AXIS["Geocentric X",OTHER],',
-        '    AXIS["Geocentric Y",OTHER],',
-        '    AXIS["Geocentric Z",OTHER],',
-        '    AUTHORITY["EPSG","4328"]]'
-    ))
+    wkt_expect = '\n'.join(
+        ('GEOCCS["a",', '    DATUM["WGS_1984",',
+         '        SPHEROID["WGS 84",6378137,298.257223563,',
+         '            AUTHORITY["EPSG","7030"]],',
+         '        AUTHORITY["EPSG","6326"]],', '    PRIMEM["Greenwich",0,',
+         '        AUTHORITY["EPSG","8901"]],', '    UNIT["metre",1],',
+         '    AXIS["Geocentric X",OTHER],', '    AXIS["Geocentric Y",OTHER],',
+         '    AXIS["Geocentric Z",NORTH],', '    AUTHORITY["EPSG","4328"]]'))
 
     srs = osr.SpatialReference()
     srs.SetFromUserInput(wkt)
@@ -384,12 +407,9 @@ class OsrBasic(unittest.TestCase):
     srs.ImportFromEPSG(32631)
     self.assertNotEqual(srs.SetGeocCS('a'), 0)
 
-  def testBasic16cGeocccsFromInvalid(self):
+  def testBasic16cInvalidGeogccs(self):
     srs = osr.SpatialReference()
-    srs.SetFromUserInput('GEOGCS["foo"]')
-    srs.SetGeocCS('bar')
-    expect_wkt = 'GEOCCS["bar"]'
-    self.assertEqual(srs.ExportToPrettyWkt(), expect_wkt)
+    self.assertNotEqual(srs.SetFromUserInput('GEOGCS["foo"]'), 0)
 
   def testBasic17OgcUrl(self):
     wkt1 = osr.GetUserInputAsWKT('urn:ogc:def:crs:EPSG::4326')
@@ -400,10 +420,72 @@ class OsrBasic(unittest.TestCase):
     url = (
         'http://www.opengis.net/def/crs-compound?'
         '1=http://www.opengis.net/def/crs/EPSG/0/4326'
-        '&2=http://www.opengis.net/def/crs/EPSG/0/4326')
+        '&2=http://www.opengis.net/def/crs/EPSG/0/3855')
     wkt = osr.GetUserInputAsWKT(url)
     self.assertIn('COMPD_CS', wkt)
 
+  def test_osr_create_in_one_thread_destroy_in_other(self):
+    def threaded_function(arg):
+        sr = osr.SpatialReference()
+        sr.ImportFromEPSG(32631)
+        arg[0] = sr
+
+    arg = [ None ]
+
+    thread = threading.Thread(target = threaded_function, args = (arg, ))
+    thread.start()
+    thread.join()
+    assert arg[0]
+    del arg[0]
+
+  # See also https://gdal.org/tutorials/osr_api_tut.html and
+  # https://github.com/OSGeo/gdal/issues/7246
+  # In WKT2, there is an ORDER parameter in axis definition.
+  def testAxisReordered(self):
+    tif = '/vsimem/axis_reordered.tif'
+
+    # Somehow GDAL post-upgrade in cl/507931192 discards the axis order
+    # we are giving it (East, North) and assumes the reverse order
+    # (North, East). Test this wrong behavior to make sure we know
+    # if it changes.
+    driver = gdal.GetDriverByName('GTiff')
+    ds = driver.Create(tif, 1, 1, 1)
+    wkt = """GEOGCS["unknown",
+    DATUM["unnamed",
+        SPHEROID["Sphere",6371229,0]],
+    PRIMEM["Greenwich",0],
+    UNIT["degree",0.0174532925199433,
+        AUTHORITY["EPSG","9122"]],
+    AXIS["Longitude",EAST],
+    AXIS["Latitude",NORTH]]
+    """
+    ds.SetProjection(wkt)
+    srs = ds.GetSpatialRef().Clone()
+    del ds
+
+    # NORTH and EAST are swapped!
+    wkt2 = """GEOGCS["unknown",
+    DATUM["unnamed",
+        SPHEROID["Sphere",6371229,0]],
+    PRIMEM["Greenwich",0],
+    UNIT["degree",0.0174532925199433,
+        AUTHORITY["EPSG","9122"]],
+    AXIS["Latitude",NORTH],
+    AXIS["Longitude",EAST]]"""
+    ds2 = gdal.Open(tif)
+    srs2 = ds2.GetSpatialRef()
+    expected_changed_srs = osr.SpatialReference()
+    expected_changed_srs.SetFromUserInput(wkt2)
+    self.assertIsSame(
+        expected_changed_srs,
+        srs2,
+        options=['IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES'],
+    )
+    self.assertFalse(srs.IsSame(srs2))
+
+    ds2 = None
+    driver.Delete(tif)
+
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

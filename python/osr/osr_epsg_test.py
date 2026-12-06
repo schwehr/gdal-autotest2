@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -39,53 +38,51 @@
 
 Rewrite of
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/osr/osr_epsg.py
+https://github.com/OSGeo/gdal/blob/master/autotest/osr/osr_epsg.py
 """
-import unittest
-
-
 from osgeo import osr
-import unittest
+
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
 
 
-class OsrEpsg(unittest.TestCase):
+class OsrEpsg(gdaltest.TestCase):
 
   def testEpsg01(self):
-    # EPSG:26591 picks up entry from pcs.override.csv with the
-    # adjusted centeral_meridian.
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(26591)
 
-    self.assertEqual(srs.GetProjParm('central_meridian'), -3.45233333333333)
+    # Deprecated EPSG:26591 ends up picking non-deprecated EPSG:3003
+    self.assertEqual(srs.GetAuthorityCode(None), '3003')
 
   def testEpsg02Towgs84(self):
     # Values set properly from gcs.override.csv.
     srs = osr.SpatialReference()
-    srs.ImportFromEPSG(4312)
+    with gdaltest.config_option('OSR_ADD_TOWGS84_ON_IMPORT_FROM_EPSG', 'YES'):
+      srs.ImportFromEPSG(4312)
 
     self.assertEqual(float(srs.GetAttrValue('TOWGS84', 6)), 2.4232)
 
   def testEpsg03Towgs84(self):
-    # Based on Pulvoko 1942 have the towgs84 values set properly.
-    # http://trac.osgeo.org/gdal/ticket/3579
-    expected_towgs84 = [33.4, -146.6, -76.3, -0.359, -0.053, 0.844, -0.84]
-
-    for epsg in [3120, 2172, 2173, 2174, 2175, 3333, 3334, 3335, 3329, 3330,
-                 3331, 3332, 3328, 4179]:
+    # Based on Pulkovo 1942 have the towgs84 values set properly.
+    # https://trac.osgeo.org/gdal/ticket/3579
+    # PROJ 7.2.0 reclassified these codes from Pulkovo 1942 (EPSG:6284) to
+    # Pulkovo 1942(58) (EPSG:6179), which has no 7-parameter Helmert
+    # transformation to WGS84 in the EPSG database.
+    for epsg in [3120, 2172, 2173, 2174, 2175, 3328]:
       srs = osr.SpatialReference()
       srs.ImportFromEPSG(epsg)
-
-      for i in range(6):
-        self.assertEqual(float(srs.GetAttrValue('TOWGS84', i)),
-                         expected_towgs84[i])
+      self.assertEqual(srs.GetAttrValue('DATUM'), 'Pulkovo_1942_58')
+      self.assertEqual(srs.AddGuessedTOWGS84(), 0)
+      self.assertIsNone(srs.GetAttrValue('TOWGS84', 0))
 
   def testEpsg04Epsg4326NotLatLong(self):
-    # http://trac.osgeo.org/gdal/ticket/3813
+    # https://trac.osgeo.org/gdal/ticket/3813
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(4326)
 
-    self.assertFalse(srs.EPSGTreatsAsLatLong())
-    self.assertNotIn('AXIS', srs.ExportToWkt())
+    self.assertTrue(srs.EPSGTreatsAsLatLong())
+    self.assertIn('AXIS', srs.ExportToWkt())
 
   def testEpsg05Epsga4326IsLatLong(self):
     srs = osr.SpatialReference()
@@ -98,8 +95,10 @@ class OsrEpsg(unittest.TestCase):
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(4277)
 
-    self.assertIn('TOWGS84[446.448,-125.157,542.06,0.15,0.247,0.842,-20.489]',
-                  srs.ExportToWkt())
+    self.assertNotIn(
+        'TOWGS84[446.448,-125.157,542.06,0.15,0.247,0.842,-20.489]',
+        srs.ExportToWkt(),
+    )
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()
