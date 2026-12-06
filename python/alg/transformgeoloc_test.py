@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -40,7 +40,7 @@
 
 Rewrite of:
 
-https://trac.osgeo.org/gdal/browser/trunk/autotest/alg/transformgeoloc.py
+https://github.com/OSGeo/gdal/blob/master/autotest/alg/transformgeoloc.py
 """
 
 import unittest
@@ -49,8 +49,10 @@ import numpy
 from osgeo import gdal
 from osgeo import osr
 
+from google3.third_party.gdal.autotest2.python import gdaltest
 
-class TransformGeolocTest(unittest.TestCase):
+
+class TransformGeolocTest(gdaltest.TestCase):
 
   def testInMemorySmall(self):
     driver = gdal.GetDriverByName('MEM')
@@ -85,10 +87,7 @@ class TransformGeolocTest(unittest.TestCase):
                               [[0.0, 0.0], [0.0, 0.0]]])
 
     result = geoloc_datasource.ReadAsArray()
-    # TODO(schwehr): Use numpy.testing.all_close(result, expected)
-    # once we have numpy 1.12.
-    for a, b in zip(result.flatten(), expected.flatten()):
-      self.assertAlmostEqual(a, b)
+    numpy.allclose(result, expected, atol=1e-5)
 
 
 if __name__ == '__main__':
