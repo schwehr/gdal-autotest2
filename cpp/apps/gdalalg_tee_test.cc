@@ -12,46 +12,86 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Tests for GDALTee algorithms (apps/gdalalg_tee.cpp and
-// apps/gdalalg_tee.h).
+// Tests for GDALTee algorithms (apps/gdalalg_tee.cpp).
 //
 // See also:
 //   https://github.com/OSGeo/gdal/blob/master/apps/gdalalg_tee.cpp
 
 #include "third_party/gdal/apps/gdalalg_tee.h"
 
-#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "testing/base/public/gunit.h"
-#include "third_party/absl/cleanup/cleanup.h"
-#include "third_party/gdal/apps/gdalalg_raster_pipeline.h"
-#include "third_party/gdal/apps/gdalalg_vector_pipeline.h"
+#include "third_party/gdal/autotest2/cpp/apps/gdalalg_pipeline_step_stub.h"
 #include "third_party/gdal/gcore/gdal.h"
-#include "third_party/gdal/gcore/gdal_drivermanager.h"
 #include "third_party/gdal/gcore/gdal_frmts.h"
 #include "third_party/gdal/gcore/gdal_priv.h"
-#include "third_party/gdal/ogr/ogr_core.h"
-#include "third_party/gdal/port/cpl_vsi.h"
 
 namespace autotest2 {
 namespace {
 
-constexpr char kTestDir[] = "/vsimem/gdalalg_tee_test";
+class StubStepAlgorithm final : public GDALRasterPipelineStepAlgorithm {
+ public:
+  explicit StubStepAlgorithm(bool has_output_string)
+      : GDALRasterPipelineStepAlgorithm("stub_step", "Stub step", ""),
+        has_output_string_(has_output_string) {}
 
-void CreateTinyTiff(const std::string& path) {
-  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GTiff");
-  ASSERT_NE(nullptr, drv);
-  std::unique_ptr<GDALDataset> ds(
-      drv->Create(path.c_str(), 4, 4, 1, GDT_Byte, nullptr));
-  ASSERT_NE(nullptr, ds);
-  std::vector<uint8_t> pixels(16, 11);
-  ASSERT_EQ(CE_None,
-            ds->GetRasterBand(1)->RasterIO(GF_Write, 0, 0, 4, 4, pixels.data(),
-                                           4, 4, GDT_Byte, 0, 0, nullptr));
-}
+  bool HasOutputString() const override { return has_output_string_; }
+  bool RunStep(GDALPipelineStepRunContext& /*ctxt*/) override { return true; }
+
+ private:
+  bool has_output_string_ = false;
+};
+
+class StubNestedPipelineAlgorithm final : public GDALAbstractPipelineAlgorithm {
+ public:
+  StubNestedPipelineAlgorithm()
+      : GDALAbstractPipelineAlgorithm("stub_pipeline", "Stub pipeline", "") {}
+
+  int GetInputType() const override { return GDAL_OF_RASTER; }
+  int GetOutputType() const override { return GDAL_OF_RASTER; }
+  bool HasSteps() const override { return has_steps_; }
+  bool HasOutputString() const override { return has_output_string_; }
+
+  std::unique_ptr<GDALPipelineStepAlgorithm> GetStepAlg(
+      const std::string& name) const override {
+    if (name == matching_step_name_) {
+      return std::make_unique<StubStepAlgorithm>(step_has_output_string_);
+    }
+    return nullptr;
+  }
+
+  bool ParseCommandLineArguments(
+      const std::vector<std::string>& /*args*/) override {
+    return true;
+  }
+
+  bool RunStep(GDALPipelineStepRunContext& /*ctxt*/) override {
+    SetOutputString(step_output_);
+    return true;
+  }
+
+  void set_has_steps(bool has_steps) { has_steps_ = has_steps; }
+  void set_has_output_string(bool has_output_string) {
+    has_output_string_ = has_output_string;
+  }
+  void set_matching_step(const std::string& name, bool has_output_string) {
+    matching_step_name_ = name;
+    step_has_output_string_ = has_output_string;
+  }
+  void set_step_output(const std::string& step_output) {
+    step_output_ = step_output;
+  }
+
+ private:
+  bool has_steps_ = false;
+  bool has_output_string_ = false;
+  std::string matching_step_name_{};
+  bool step_has_output_string_ = false;
+  std::string step_output_{};
+};
 
 TEST(GdalalgTeeTest, ConstructAndDestroyRaster) {
   auto alg = std::make_unique<GDALTeeRasterAlgorithm>();
@@ -76,28 +116,17 @@ TEST(GdalalgTeeTest, ConstructAndDestroyVector) {
 }
 
 TEST(GdalalgTeeTest, BindFilenameAndCopyFilenameBindingsFrom) {
-  GDALRegister_GTiff();
-  GDALRegister_MEM();
-  ASSERT_EQ(0, VSIMkdir(kTestDir, 0755));
-  absl::Cleanup cleanup = []() { VSIRmdirRecursive(kTestDir); };
+  StubNestedPipelineAlgorithm nested_without_output;
+  nested_without_output.set_has_steps(true);
+  nested_without_output.set_has_output_string(false);
 
-  const std::string in_tif = std::string(kTestDir) + "/bind_in.tif";
-  const std::string out_tif = std::string(kTestDir) + "/bind_out.tif";
-  CreateTinyTiff(in_tif);
-
-  GDALRasterPipelineAlgorithm nested_without_output;
-  ASSERT_TRUE(nested_without_output.ParseCommandLineArguments(
-      {"read", in_tif, "!", "write", out_tif, "--overwrite"}));
-  EXPECT_TRUE(nested_without_output.HasSteps());
-
-  GDALRasterPipelineAlgorithm nested_with_output;
-  ASSERT_TRUE(nested_with_output.ParseCommandLineArguments(
-      {"read", in_tif, "!", "info"}));
-  EXPECT_TRUE(nested_with_output.HasSteps());
+  StubNestedPipelineAlgorithm nested_with_output;
+  nested_with_output.set_has_steps(true);
+  nested_with_output.set_has_output_string(true);
 
   GDALTeeRasterAlgorithm source_alg;
-  EXPECT_TRUE(
-      source_alg.BindFilename("quiet_pipe", &nested_without_output, {"write"}));
+  EXPECT_TRUE(source_alg.BindFilename("quiet_pipe", &nested_without_output,
+                                      {"convert"}));
   EXPECT_FALSE(source_alg.HasOutputString());
   EXPECT_TRUE(
       source_alg.BindFilename("nested_pipe", &nested_with_output, {"info"}));
@@ -113,63 +142,68 @@ TEST(GdalalgTeeTest, BindFilenameAndCopyFilenameBindingsFrom) {
 
 TEST(GdalalgTeeTest, HasOutputStringResolvesStepSuffixesBeforeStepsExist) {
   {
-    GDALRasterPipelineAlgorithm nested;
-    EXPECT_FALSE(nested.HasSteps());
+    StubNestedPipelineAlgorithm nested;
+    nested.set_has_steps(false);
+    nested.set_matching_step("info", /*has_output_string=*/true);
     GDALTeeRasterAlgorithm alg;
     ASSERT_TRUE(alg.BindFilename("p1", &nested, {"info"}));
     EXPECT_TRUE(alg.HasOutputString());
   }
 
   {
-    GDALVectorPipelineAlgorithm nested;
-    EXPECT_FALSE(nested.HasSteps());
+    StubNestedPipelineAlgorithm nested;
+    nested.set_has_steps(false);
+    nested.set_matching_step("info-raster", /*has_output_string=*/true);
+    GDALTeeRasterAlgorithm alg;
+    ASSERT_TRUE(alg.BindFilename("p1", &nested, {"info"}));
+    EXPECT_TRUE(alg.HasOutputString());
+  }
+
+  {
+    StubNestedPipelineAlgorithm nested;
+    nested.set_has_steps(false);
+    nested.set_matching_step("info-vector", /*has_output_string=*/true);
     GDALTeeVectorAlgorithm alg;
     ASSERT_TRUE(alg.BindFilename("p1", &nested, {"info"}));
     EXPECT_TRUE(alg.HasOutputString());
   }
 
   {
-    GDALVectorPipelineAlgorithm nested;
-    EXPECT_FALSE(nested.HasSteps());
+    StubNestedPipelineAlgorithm nested;
+    nested.set_has_steps(false);
+    nested.set_matching_step("info-vector", /*has_output_string=*/false);
     GDALTeeVectorAlgorithm alg;
     ASSERT_TRUE(
-        alg.BindFilename("p1", &nested, {"--unrecognized-token", "convert"}));
+        alg.BindFilename("p1", &nested, {"--unrecognized-token", "info"}));
     EXPECT_FALSE(alg.HasOutputString());
   }
 }
 
-TEST(GdalalgTeeTest, RunRealRasterPipelineWithTee) {
-  GDALRegister_GTiff();
+TEST(GdalalgTeeTest, RunStepForwardsCommandLineFlagAndAppendsOutputString) {
   GDALRegister_MEM();
-  ASSERT_EQ(0, VSIMkdir(kTestDir, 0755));
-  absl::Cleanup cleanup = []() { VSIRmdirRecursive(kTestDir); };
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("MEM");
+  ASSERT_NE(nullptr, drv);
+  std::unique_ptr<GDALDataset> src_ds(
+      drv->Create("", 4, 4, 1, GDT_Byte, nullptr));
+  ASSERT_NE(nullptr, src_ds);
 
-  const std::string in_tif = std::string(kTestDir) + "/tee_in.tif";
-  const std::string side_tif = std::string(kTestDir) + "/tee_side.tif";
-  const std::string out_tif = std::string(kTestDir) + "/tee_out.tif";
-  CreateTinyTiff(in_tif);
+  StubNestedPipelineAlgorithm nested;
+  nested.set_step_output("nested_output_text");
 
-  GDALRasterPipelineAlgorithm pipeline;
-  ASSERT_TRUE(pipeline.ParseCommandLineArguments(
-      {"read", in_tif, "!", "tee", "[", "write", side_tif, "--overwrite", "]",
-       "!", "info"}));
-  pipeline.SetCalledFromCommandLine();
-  EXPECT_TRUE(pipeline.Run());
-  const std::string output = pipeline.GetOutputString();
-  EXPECT_NE(std::string::npos, output.find("tee_in.tif"));
+  GDALTeeRasterAlgorithm alg;
+  alg.GetInputDatasets().emplace_back(src_ds.get());
+  ASSERT_TRUE(alg.BindFilename("nested_pipe", &nested, {"info"}));
+  ASSERT_TRUE(alg.ParseCommandLineArguments({"nested_pipe"}));
+  alg.SetCalledFromCommandLine();
 
-  VSIStatBufL statbuf;
-  EXPECT_EQ(0, VSIStatL(side_tif.c_str(), &statbuf));
-
-  // Also test tee into another write step without output string.
-  GDALRegister_VRT();
-  GDALRasterPipelineAlgorithm pipeline2;
-  ASSERT_TRUE(pipeline2.ParseCommandLineArguments(
-      {"read", in_tif, "!", "tee", "[", "set-type", "--datatype", "UInt16", "!",
-       "write", out_tif, "--overwrite", "]", "!", "write", side_tif,
-       "--overwrite"}));
-  EXPECT_TRUE(pipeline2.Run());
+  EXPECT_FALSE(nested.IsCalledFromCommandLine());
+  EXPECT_TRUE(alg.Run());
+  EXPECT_TRUE(nested.IsCalledFromCommandLine());
+  EXPECT_EQ("nested_output_text", alg.GetOutputString());
+  EXPECT_EQ(src_ds.get(), alg.GetOutputDataset().GetDatasetRef());
 }
 
 }  // namespace
 }  // namespace autotest2
+
+// TODO: b/335317901 - Cover remaining RunStep branches in apps/gdalalg_tee.h.

@@ -77,6 +77,9 @@ static inline void TrackingGDALClose(GDALDatasetH ds) {
 
 static inline void* TrackingCPLRealloc(void* ptr, size_t size) {
   void* res = ::VSIRealloc(ptr, size);
+  // Heuristic assumes `pasGCPs` is the only `CPLRealloc` call in
+  // `apps/gdaltransform.cpp`; a future GDAL upgrade adding another `CPLRealloc`
+  // whose size is a multiple of `sizeof(GDAL_GCP)` would collide.
   if ((ptr == nullptr || ptr == g_pasGCPs) && size % sizeof(GDAL_GCP) == 0) {
     g_pasGCPs = static_cast<GDAL_GCP*>(res);
     g_nGCPCount = static_cast<int>(size / sizeof(GDAL_GCP));

@@ -93,6 +93,16 @@ TEST(GdalalgVsiCopyTest, MissingArguments) {
   EXPECT_FALSE(alg.ParseCommandLineArguments({"source_only"}));
 }
 
+TEST(GdalalgVsiCopyTest, DestinationStdoutAutomaticallyEnablesQuiet) {
+  GDALVSICopyAlgorithm alg;
+  const GDALAlgorithmArg* quiet_arg = alg.GetArg(GDAL_ARG_NAME_QUIET);
+  ASSERT_NE(nullptr, quiet_arg);
+  EXPECT_FALSE(quiet_arg->Get<bool>());
+  EXPECT_TRUE(
+      alg.ParseCommandLineArguments({"/vsimem/src.txt", "/vsistdout/"}));
+  EXPECT_TRUE(quiet_arg->Get<bool>());
+}
+
 TEST(GdalalgVsiCopyTest, CopySingleFileSuccess) {
   absl::Cleanup cleanup = [] { VSIRmdirRecursive(kWorkingDir); };
   ASSERT_EQ(0, VSIMkdir(kWorkingDir, 0755));

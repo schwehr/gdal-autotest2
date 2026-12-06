@@ -108,6 +108,7 @@ TEST(CommonUtilsTest, EarlySetConfigOptionsMissingValues) {
       EarlySetConfigOptions(static_cast<int>(argv.size()), argv.data());
     }
     // No error because i + 1 < argc is false
+    EXPECT_EQ(CE_None, CPLGetLastErrorType());
     CPLErrorReset();
   }
 

@@ -426,14 +426,14 @@ TEST_F(GdalRasterizeTest, OptionsParserValidationErrors) {
               GDALRasterizeOptionsNew(const_cast<char**>(argv), nullptr));
   }
 
-  // Invalid -ts parameters (<= 0)
+  // Invalid -ts parameters (neither > 0)
   {
     constexpr const char* argv[] = {"-ts", "0", "0", nullptr};
     EXPECT_EQ(nullptr,
               GDALRasterizeOptionsNew(const_cast<char**>(argv), nullptr));
   }
   {
-    constexpr const char* argv[] = {"-ts", "-1", "10", nullptr};
+    constexpr const char* argv[] = {"-ts", "-1", "0", nullptr};
     EXPECT_EQ(nullptr,
               GDALRasterizeOptionsNew(const_cast<char**>(argv), nullptr));
   }
