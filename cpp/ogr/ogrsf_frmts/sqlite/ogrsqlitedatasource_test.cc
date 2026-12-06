@@ -37,6 +37,7 @@
 #include "third_party/absl/cleanup/cleanup.h"
 #include "third_party/gdal/gcore/gdal.h"
 #include "third_party/gdal/gcore/gdal_dataset.h"
+#include "third_party/gdal/gcore/gdal_driver.h"
 #include "third_party/gdal/gcore/gdal_drivermanager.h"
 #include "third_party/gdal/gcore/gdal_openinfo.h"
 #include "third_party/gdal/ogr/ogr_core.h"
@@ -2401,6 +2402,42 @@ TEST_F(OgrSqliteDataSourceTest, AdditionalCoverageForCloseOpenSrsAndStats) {
     OGRSpatialReference srs32633;
     srs32633.importFromEPSG(32633);
     poNocaseSQLite->FetchSRSId(&srs32633);
+  }
+}
+
+TEST_F(OgrSqliteDataSourceTest, ReadOnlyOpenKeepsUpstreamSqliteDefaults) {
+  const std::string db_path =
+      std::string(kTestDir) + "/upstream_defaults_ro.sqlite";
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("SQLite");
+  ASSERT_NE(nullptr, drv);
+
+  {
+    GDALDatasetUniquePtr ds(
+        drv->Create(db_path.c_str(), 0, 0, 0, GDT_Unknown, nullptr));
+    ASSERT_NE(nullptr, ds);
+    OGRLayer* layer = ds->CreateLayer("pts", nullptr, wkbNone, nullptr);
+    ASSERT_NE(nullptr, layer);
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+
+  {
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(db_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY));
+    ASSERT_NE(nullptr, ds);
+    auto* sqlite_ds = dynamic_cast<OGRSQLiteDataSource*>(ds.get());
+    ASSERT_NE(nullptr, sqlite_ds);
+    sqlite3* db = sqlite_ds->GetDB();
+    ASSERT_NE(nullptr, db);
+
+    int defensive = -1;
+    ASSERT_EQ(SQLITE_OK,
+              sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, -1, &defensive));
+    EXPECT_EQ(0, defensive);
+    int trusted = -1;
+    ASSERT_EQ(SQLITE_OK, sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA,
+                                           -1, &trusted));
+    EXPECT_EQ(1, trusted);
+    ASSERT_EQ(CE_None, ds->Close());
   }
 }
 
