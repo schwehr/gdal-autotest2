@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -36,24 +35,22 @@
 
 Rewrite of:
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/gcore/envi_read.py
+https://github.com/OSGeo/gdal/blob/master/autotest/gcore/envi_read.py
 """
 
-
 from osgeo import gdal
-import unittest
-from autotest2.gcore import gcore_util
-from autotest2.gdrivers import gdrivers_util
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python.gcore import gcore_util
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 
 EXT = '.raw'
 
 
-@gdrivers_util.SkipIfDriverMissing(gdrivers_util.ENVI_DRIVER)
 class EnviReadTest(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
-    super(EnviReadTest, self).setUp(gdrivers_util.ENVI_DRIVER, EXT)
+  def setUp(self):  # pyrefly: ignore[bad-override]
+    super().setUp(gdrivers_util.ENVI_DRIVER, EXT)
 
   def testDrvOpenAndBand(self):
     self.CheckDriver()
@@ -77,4 +74,4 @@ class EnviReadTest(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

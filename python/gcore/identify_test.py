@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -39,28 +38,26 @@
 
 Rewrite of:
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/gcore/identify.py
+https://github.com/OSGeo/gdal/blob/master/autotest/gcore/identify.py
 
 TODO(schwehr): Create a pretty differencing tool for WKT.
 """
 
 import os
 
-
 from osgeo import gdal
-import unittest
-from autotest2.gcore import gcore_util
-from autotest2.gdrivers import gdrivers_util
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python.gcore import gcore_util
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 EXT = '.tif'
 
 
 class IdentTest(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
-    super(IdentTest, self).setUp(gdrivers_util.GTIFF_DRIVER, EXT)
+  def setUp(self):  # pyrefly: ignore[bad-override]
+    super().setUp(gdrivers_util.GTIFF_DRIVER, EXT)
 
-  @gdrivers_util.SkipIfDriverMissing(gdrivers_util.GTIFF_DRIVER)
   def testIdent1(self):
     filepath = gcore_util.GetTestFilePath('byte.tif')
     file_list = gdal.ReadDir(os.path.dirname(filepath))
@@ -68,7 +65,6 @@ class IdentTest(gdrivers_util.DriverTestCase):
     self.assertIsNotNone(drv)
     self.assertEqual(drv.GetDescription().lower(), gdrivers_util.GTIFF_DRIVER)
 
-  @gdrivers_util.SkipIfDriverMissing(gdrivers_util.GTIFF_DRIVER)
   def testIdent1NoDirectoryList(self):
     filepath = gcore_util.GetTestFilePath('byte.tif')
     drv = gdal.IdentifyDriver(filepath)
@@ -109,4 +105,4 @@ class IdentTest(gdrivers_util.DriverTestCase):
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

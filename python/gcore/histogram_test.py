@@ -1,12 +1,10 @@
-#!/usr/bin/env python
-
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -40,20 +38,18 @@
 
 Rewrite of:
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/gcore/histogram.py
+https://github.com/OSGeo/gdal/blob/master/autotest/gcore/histogram.py
 """
 
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python.gcore import gcore_util
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
-import unittest
-from autotest2.gcore import gcore_util
-from autotest2.gdrivers import gdrivers_util
 
-
-@gdrivers_util.SkipIfDriverMissing(gdrivers_util.GTIFF_DRIVER)
 class HistogramTiffTest(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
-    super(HistogramTiffTest, self).setUp(gdrivers_util.GTIFF_DRIVER, '.tif')
+  def setUp(self):  # pyrefly: ignore[bad-override]
+    super().setUp(gdrivers_util.GTIFF_DRIVER, '.tif')
 
   def testHist1Simple(self):
     filepath = gcore_util.GetTestFilePath('utmsmall.tif')
@@ -73,7 +69,7 @@ class HistogramTiffTest(gdrivers_util.DriverTestCase):
         0, 0, 0, 0, 0, 237, 0, 0, 0, 0, 0, 0, 0, 172, 0, 0, 0, 0, 0, 0, 0, 0,
         159, 0, 0, 0, 0, 0, 0, 0, 105, 0, 0, 0, 0, 0, 0, 0, 824
     ]
-    band = self.src.GetRasterBand(1)
+    band = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
 
     self.assertEqual(band.GetHistogram(), expected_hist)
 
@@ -85,7 +81,7 @@ class HistogramTiffTest(gdrivers_util.DriverTestCase):
         10, 52, 115, 219, 371, 493, 825, 1077, 1279, 1302, 1127, 783, 625, 462,
         331, 929
     ]
-    band = self.src.GetRasterBand(1)
+    band = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
 
     self.assertEqual(band.GetHistogram(buckets=16, max=255.5, min=-0.5,
                                        include_out_of_range=True,
@@ -113,15 +109,14 @@ class HistogramTiffTest(gdrivers_util.DriverTestCase):
             0, 0, 172, 0, 0, 0, 0, 0, 0, 0, 0, 159, 0, 0, 0, 0, 0, 0, 0, 105,
             0, 0, 0, 0, 0, 0, 0, 824
             ])
-    band = self.src.GetRasterBand(1)
+    band = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
     self.assertEqual(band.GetDefaultHistogram(force=True), expected_hist)
 
 
-@gdrivers_util.SkipIfDriverMissing(gdrivers_util.AAIGRID_DRIVER)
 class HistogramAaiGridTest(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
-    super(HistogramAaiGridTest, self).setUp(gdrivers_util.AAIGRID_DRIVER,
+  def setUp(self):  # pyrefly: ignore[bad-override]
+    super().setUp(gdrivers_util.AAIGRID_DRIVER,
                                             '.grd')
 
   def testHist3AaiGrid(self):
@@ -131,7 +126,7 @@ class HistogramAaiGridTest(gdrivers_util.DriverTestCase):
     expected_hist = [
         0, 0, 0, 0, 0, 1, 0, 1, 1, 3, 3, 2, 0, 5, 3, 4, 0, 1, 1, 2, 3
         ]
-    band = self.src.GetRasterBand(1)
+    band = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
 
     self.assertEqual(band.GetHistogram(buckets=21, max=100, min=-100,
                                        include_out_of_range=True,
@@ -145,7 +140,7 @@ class HistogramAaiGridTest(gdrivers_util.DriverTestCase):
     expected_hist = [
         0, 0, 0, 0, 0, 1, 0, 1, 1, 3, 3, 2, 0, 5, 3, 4, 0, 1, 1, 2, 0
         ]
-    band = self.src.GetRasterBand(1)
+    band = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
 
     self.assertEqual(band.GetHistogram(buckets=21, max=100, min=-100,
                                        include_out_of_range=False,
@@ -153,21 +148,20 @@ class HistogramAaiGridTest(gdrivers_util.DriverTestCase):
                      expected_hist)
 
 
-@gdrivers_util.SkipIfDriverMissing(gdrivers_util.JPEG_DRIVER)
 class HistogramJpegTest(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
-    super(HistogramJpegTest, self).setUp(gdrivers_util.JPEG_DRIVER, '.grd')
+  def setUp(self):  # pyrefly: ignore[bad-override]
+    super().setUp(gdrivers_util.JPEG_DRIVER, '.grd')
 
   def testHist6Jpeg(self):
-    # http://trac.osgeo.org/gdal/ticket/3304
-    filepath = gdrivers_util.GetTestFilePath('jpeg/albania.jpg')
+    # https://trac.osgeo.org/gdal/ticket/3304
+    filepath = gcore_util.GetTestFilePath('albania.jpg')
     self.CheckOpen(filepath)
 
-    band = self.src.GetRasterBand(1)
+    band = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
 
     self.assertIsNone(band.GetDefaultHistogram(force=False))
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

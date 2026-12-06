@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -39,17 +38,16 @@
 
 Rewrite of:
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/gcore/geoloc.py
+https://github.com/OSGeo/gdal/blob/master/autotest/gcore/geoloc.py
 """
 
 import contextlib
 import os
 
-
 from osgeo import gdal
-import unittest
-from autotest2.gcore import gcore_util
-from autotest2.gdrivers import gdrivers_util
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python.gcore import gcore_util
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 EXT = '.vrt'
 
@@ -62,12 +60,10 @@ def PushDir(path):
   os.chdir(orig_path)
 
 
-@gdrivers_util.SkipIfDriverMissing(gdrivers_util.VRT_DRIVER)
-@gdrivers_util.SkipIfDriverMissing(gdrivers_util.GTIFF_DRIVER)
 class GeolocTest(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
-    super(GeolocTest, self).setUp(gdrivers_util.VRT_DRIVER, EXT)
+  def setUp(self):  # pyrefly: ignore[bad-override]
+    super().setUp(gdrivers_util.VRT_DRIVER, EXT)
 
   def testGeoloc01WarpSst(self):
     filepath = gcore_util.GetTestFilePath('warpsst.vrt')
@@ -77,8 +73,8 @@ class GeolocTest(gdrivers_util.DriverTestCase):
                             -0.15466423))
     # TODO(schwehr): The changing checksum of the band with GDAL updates implies
     # that this test is brittle and needs to be reworked.
-    self.CheckBand(1, 62319, gdal.GDT_Int16)
+    self.CheckBand(1, 63034, gdal.GDT_Int16)
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

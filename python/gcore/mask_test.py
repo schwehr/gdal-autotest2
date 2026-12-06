@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -39,54 +38,50 @@
 
 Rewrite of:
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/gcore/mask.py
+https://github.com/OSGeo/gdal/blob/master/autotest/gcore/mask.py
 """
 
 import os
 
-
 from osgeo import gdal
 from osgeo import gdalconst
-import unittest
-from autotest2.gcore import gcore_util
-from autotest2.gdrivers import gdrivers_util
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python.gcore import gcore_util
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 EXT = '.tif'
 
 
-@gdrivers_util.SkipIfDriverMissing(gdrivers_util.GTIFF_DRIVER)
 class MaskTest(gdrivers_util.DriverTestCase):
 
-  def setUp(self):
-    super(MaskTest, self).setUp(gdrivers_util.GTIFF_DRIVER, EXT)
+  def setUp(self):  # pyrefly: ignore[bad-override]
+    super().setUp(gdrivers_util.GTIFF_DRIVER, EXT)
 
   def testMask01AllValidChecksum(self):
     filepath = gcore_util.GetTestFilePath('byte.tif')
     self.CheckOpen(filepath)
-    band = self.src.GetRasterBand(1)
+    band = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
     self.assertEqual(band.GetMaskFlags(),
                      gdalconst.GMF_ALL_VALID)
     self.assertEqual(band.GetMaskBand().Checksum(), 4873)
 
-  @gdrivers_util.SkipIfDriverMissing(gdrivers_util.VRT_DRIVER)
   def testMask02VrtNodata(self):
     filepath = gcore_util.GetTestFilePath('byte.vrt')
     self.CheckOpen(filepath, check_driver='vrt')
-    band = self.src.GetRasterBand(1)
+    band = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
     self.assertEqual(band.GetMaskFlags(),
                      gdalconst.GMF_NODATA)
     self.assertEqual(band.GetMaskBand().Checksum(), 4209)
 
-  @gdrivers_util.SkipIfDriverMissing(gdrivers_util.PNG_DRIVER)
   def testMask03PngAlpha(self):
     filepath = gcore_util.GetTestFilePath('stefan_full_rgba.png')
     self.CheckOpen(filepath, check_driver='png')
     expected_flags = gdalconst.GMF_ALPHA + gdalconst.GMF_PER_DATASET
 
-    band_1 = self.src.GetRasterBand(1)
-    band_2 = self.src.GetRasterBand(2)
-    band_3 = self.src.GetRasterBand(3)
-    band_4 = self.src.GetRasterBand(4)
+    band_1 = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
+    band_2 = self.src.GetRasterBand(2)  # pyrefly: ignore[missing-attribute]
+    band_3 = self.src.GetRasterBand(3)  # pyrefly: ignore[missing-attribute]
+    band_4 = self.src.GetRasterBand(4)  # pyrefly: ignore[missing-attribute]
 
     self.assertEqual(band_1.GetMaskFlags(), expected_flags)
     self.assertEqual(band_1.GetMaskBand().Checksum(), 10807)
@@ -98,17 +93,17 @@ class MaskTest(gdrivers_util.DriverTestCase):
     self.assertEqual(band_4.GetMaskFlags(), gdal.GMF_ALL_VALID)
     self.assertEqual(band_4.GetMaskBand().Checksum(), 36074)
 
-  @gdrivers_util.SkipIfDriverMissing(gdrivers_util.JPEG_DRIVER)
+  # frmts/raw/pnmdataset is not in google3.
   @gdrivers_util.SkipIfDriverMissing(gdrivers_util.PNM_DRIVER)
   def testMask04Jpg(self):
     filepath = gdrivers_util.GetTestFilePath('masked.jpg')
     # TODO(schwehr): Set check_driver to 'jpeg'.
     self.CheckOpen(filepath, check_driver=False)
-    band_src = self.src.GetRasterBand(1)
+    band_src = self.src.GetRasterBand(1)  # pyrefly: ignore[missing-attribute]
     self.assertEqual(band_src.GetMaskFlags(), gdal.GMF_PER_DATASET)
     self.assertEqual(band_src.GetMaskBand().Checksum(), 770)
 
-    with gdrivers_util.ConfigOption('GDAL_PAM_ENABLED', 'ON'):
+    with gdal.config_option('GDAL_PAM_ENABLED', 'ON'):
       with gcore_util.TestTemporaryDirectory(prefix='MaskCopy') as tmpdir:
         filepath_dst = os.path.join(tmpdir, 'mask_4.pnm')
         drv = gdal.GetDriverByName(gdrivers_util.PNM_DRIVER)
@@ -117,7 +112,7 @@ class MaskTest(gdrivers_util.DriverTestCase):
         self.assertEqual(band.GetMaskFlags(), gdal.GMF_PER_DATASET)
         self.assertEqual(band.GetMaskBand().Checksum(), 770)
 
-  @gdrivers_util.SkipIfDriverMissing(gdrivers_util.JPEG_DRIVER)
+  # frmts/raw/pnmdataset is not in google3.
   @gdrivers_util.SkipIfDriverMissing(gdrivers_util.PNM_DRIVER)
   def testMask05Overviews(self):
     # Will fail with libtiff 3.8.2.
@@ -127,7 +122,7 @@ class MaskTest(gdrivers_util.DriverTestCase):
     filepath = gdrivers_util.GetTestFilePath('masked.jpg')
     # TODO(schwehr): Set check_driver to 'jpeg'.
     self.CheckOpen(filepath, check_driver=False)
-    with gdrivers_util.ConfigOption('GDAL_PAM_ENABLED', 'ON'):
+    with gdal.config_option('GDAL_PAM_ENABLED', 'ON'):
       with gcore_util.TestTemporaryDirectory(prefix='MaskOverview') as tmpdir:
         filepath_dst = os.path.join(tmpdir, 'mask_4.pnm')
         drv = gdal.GetDriverByName(gdrivers_util.PNM_DRIVER)
@@ -141,4 +136,4 @@ class MaskTest(gdrivers_util.DriverTestCase):
 # TODO(schwehr): Implement tests 6 through 23.
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

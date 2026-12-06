@@ -167,8 +167,7 @@ class VrtReadTest(parameterized.TestCase, gdaltest.TestCase):
       return gdal.config_option('VRT_NUM_THREADS', '0', thread_local=False)
     if _is_tsan():
       # TODO(schwehr): Re-enable multi-threaded TSan once upstream
-      # GDALDriver::Open() and GDALRasterBlock::Touch() (b/581830013) races
-      # are fixed.
+      # GDALDriver::Open() and GDALRasterBlock::Touch() races are fixed.
       return gdal.config_option('VRT_NUM_THREADS', '1', thread_local=False)
     if threads is None:
       return contextlib.nullcontext()
@@ -390,11 +389,16 @@ class VrtReadTest(parameterized.TestCase, gdaltest.TestCase):
       with gdal.OpenEx(vrt_path, gdal.OF_RASTER | gdal.OF_READONLY) as ds:
         gcps = ds.GetGCPs()
         self.assertLen(gcps, 2)
+        self.assertEqual(gcps[0].GCPZ, 4)
+        self.assertEqual(gcps[1].GCPZ, 5)
         self.assertEqual(ds.GetGCPCount(), 2)
         self.assertIn('WGS 84', ds.GetGCPProjection())
 
         ds.SetGCPs(gcps, ds.GetGCPProjection())
-        self.assertLen(ds.GetGCPs(), 2)
+        roundtrip_gcps = ds.GetGCPs()
+        self.assertLen(roundtrip_gcps, 2)
+        self.assertEqual(roundtrip_gcps[0].GCPZ, 4)
+        self.assertEqual(roundtrip_gcps[1].GCPZ, 5)
         self.assertEqual(ds.GetGCPCount(), 2)
         self.assertIn('WGS 84', ds.GetGCPProjection())
 
@@ -2835,16 +2839,8 @@ class VrtReadTest(parameterized.TestCase, gdaltest.TestCase):
   def test_compute_statistics_mosaic_optimization(
       self, approx_ok: bool, use_threads: bool
   ) -> None:
-    vsi_dir = self._make_vsi_dir()
-    src_filename = str(vsi_dir / 'byte.tif')
-    with gdal.OpenEx(
-        gcore_util.GetTestFilePath('byte.tif'),
-        gdal.OF_RASTER | gdal.OF_READONLY,
-    ) as orig_ds:
-      with self.gtiff_driver.CreateCopy(src_filename, orig_ds):
-        pass
-
-    with gdal.Translate('', src_filename, format='MEM') as src_ds:
+    byte_path = gcore_util.GetTestFilePath('byte.tif')
+    with gdal.Translate('', byte_path, format='MEM') as src_ds:
       with gdal.Translate(
           '', src_ds, options='-of MEM -srcwin 0 0 8 20'
       ) as src_ds1, gdal.Translate(
@@ -3336,6 +3332,38 @@ class VrtReadTest(parameterized.TestCase, gdaltest.TestCase):
           vrt_nodata=1.5,
           request_dt=gdal.GDT_Float64,
       ),
+      dict(
+          testcase_name='float32_to_int32',
+          input_dt=gdal.GDT_Float32,
+          vrt_type='Int32',
+          nodata=0,
+          vrt_nodata=255,
+          request_dt=gdal.GDT_Int32,
+      ),
+      dict(
+          testcase_name='float32_to_float32_req_int32',
+          input_dt=gdal.GDT_Float32,
+          vrt_type='Float32',
+          nodata=0,
+          vrt_nodata=255,
+          request_dt=gdal.GDT_Int32,
+      ),
+      dict(
+          testcase_name='float32_to_int32_req_float32',
+          input_dt=gdal.GDT_Float32,
+          vrt_type='Int32',
+          nodata=0,
+          vrt_nodata=255,
+          request_dt=gdal.GDT_Float32,
+      ),
+      dict(
+          testcase_name='float64_to_int32',
+          input_dt=gdal.GDT_Float64,
+          vrt_type='Int32',
+          nodata=0,
+          vrt_nodata=255,
+          request_dt=gdal.GDT_Int32,
+      ),
   )
   def test_complex_source_nodata(
       self,
@@ -3349,10 +3377,7 @@ class VrtReadTest(parameterized.TestCase, gdaltest.TestCase):
     input_filename = str(vsi_dir / 'source.tif')
     if input_dt in (gdal.GDT_Float32, gdal.GDT_Float64):
       input_val: float = 1.75
-      if vrt_type in ('Float32', 'Float64') and request_dt in (
-          gdal.GDT_Float32,
-          gdal.GDT_Float64,
-      ):
+      if request_dt in (gdal.GDT_Float32, gdal.GDT_Float64):
         expected_val: float = input_val
       else:
         expected_val = round(input_val)
@@ -3698,7 +3723,14 @@ class VrtReadTest(parameterized.TestCase, gdaltest.TestCase):
           gdal.quiet_errors(),
           self.assertRaisesRegex(RuntimeError, r'No such file or directory'),
       ):
-        ds.GetRasterBand(1).ReadAsArray()
+        ds.GetRasterBand(1).ReadAsArray(buf_xsize=1000, buf_ysize=1000)
+      expected_threaded = (
+          '1' if gdal.GetNumCPUs() >= 2 and not _is_tsan() else '0'
+      )
+      self.assertEqual(
+          ds.GetMetadataItem('MULTI_THREADED_RASTERIO_LAST_USED', '__DEBUG__'),
+          expected_threaded,
+      )
 
   # Upstream: test_vrt_read_nested_VRTDataset, test_vrt_update_nested_VRTDataset
   def test_nested_vrt_dataset_read_and_stats_update(self) -> None:

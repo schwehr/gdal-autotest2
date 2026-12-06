@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2016 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -39,20 +38,21 @@
 
 Rewrite of:
 
-https://trac.osgeo.org/gdal/browser/trunk/autotest/gcore/vsifile.py
+https://github.com/OSGeo/gdal/blob/master/autotest/gcore/vsifile.py
 """
 
 import os
-import unittest
 
+from absl import flags
 from osgeo import gdal
-import gflags as flags
-import unittest
+from google3.pyglib import file_util
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
 
 FLAGS = flags.FLAGS
 
 
-class VsiFileTest(unittest.TestCase):
+class VsiFileTest(gdaltest.TestCase):
 
   def GenericVerify(self, filename):
     """Write to a destination and try the basic VSI operations.
@@ -149,4 +149,4 @@ class VsiFileTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

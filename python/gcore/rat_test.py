@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2014 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -39,20 +38,21 @@
 
 Rewrite of
 
-http://trac.osgeo.org/gdal/browser/trunk/autotest/gcore/rat.py
+https://github.com/OSGeo/gdal/blob/master/autotest/gcore/rat.py
 """
 
 import os
 import unittest
 
-
 from osgeo import gdal
-import unittest
-from autotest2.gcore import gcore_util
-from autotest2.gdrivers import gdrivers_util
+
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
+from google3.third_party.gdal.autotest2.python.gcore import gcore_util
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 
-class RatTest(unittest.TestCase):
+class RatTest(gdaltest.TestCase):
 
   def setUp(self):
     rat = gdal.RasterAttributeTable()
@@ -85,29 +85,28 @@ class RatTest(unittest.TestCase):
     rat = self.rat.Clone()
     self.CheckRat(rat)
 
-  @unittest.skip('Needs gdal > 1.10.0')
+  # raw/pnmdataset is not in google3.
+  # TODO: b/335317901 - Switch to using a driver other than PNM.
   @gdrivers_util.SkipIfDriverMissing(gdrivers_util.PNM_DRIVER)
   def testRat02PnmPlusAuxXml(self):
-    with gdrivers_util.ConfigOption('GDAL_PAM_ENABLED', 'ON'):
+    with gdal.config_option('GDAL_PAM_ENABLED', 'ON'):
       with gcore_util.TestTemporaryDirectory() as tmpdir:
         tmp_filepath = os.path.join(tmpdir, 'rat2.pnm')
         drv = gdal.GetDriverByName('PNM')
 
-        # TODO(schwehr): Use context manager.
-        dst = drv.Create(tmp_filepath, 10, 10, 1, gdal.GDT_Byte)
-        self.CheckRat(self.rat)
-        dst.GetRasterBand(1).SetDefaultRAT(self.rat)
-        dst = None
+        with drv.Create(tmp_filepath, 10, 10, 1, gdal.GDT_Byte) as dst:
+          self.CheckRat(self.rat)
+          dst.GetRasterBand(1).SetDefaultRAT(self.rat)
 
-        src = gdal.Open(tmp_filepath, gdal.GA_Update)
-        rat = src.GetRasterBand(1).GetDefaultRAT()
-        self.CheckRat(rat)
-        src.GetRasterBand(1).SetDefaultRAT(None)
-        src = None
+        with  gdal.Open(tmp_filepath, gdal.GA_Update) as src:
+          rat = src.GetRasterBand(1).GetDefaultRAT()
+          self.CheckRat(rat)
+          src.GetRasterBand(1).SetDefaultRAT(None)
 
-        src = gdal.Open(tmp_filepath)
-        self.assertIsNotNone(src.GetRasterBand(1).GetDefaultRAT())
+        with gdal.Open(tmp_filepath) as src:
+          self.assertIsNotNone(src.GetRasterBand(1).GetDefaultRAT())
+
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()

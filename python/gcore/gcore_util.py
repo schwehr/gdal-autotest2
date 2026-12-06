@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -17,50 +17,32 @@
 This supplements the helper code in gdrivers/gdrivers_util.py.
 """
 
+from collections.abc import Generator
 import contextlib
 import errno
 import os
 import shutil
 import tempfile
 
+from absl import flags
 from osgeo import gdal
 
-import gflags as flags
-import logging
-
 FLAGS = flags.FLAGS
-
-
-def IsGdal2():
-  return (
-      int(gdal.VersionInfo()) >= 2000000 and
-      int(gdal.VersionInfo()) < 3000000)
 
 
 def GetTestFilePath(filename):
   return os.path.join(
       FLAGS.test_srcdir,
-      'autotest2/gcore/testdata',
-             os.path.split(os.path.abspath(__file__))[0],
-             'testdata'
-      filename
-      )
-
-
-@contextlib.contextmanager
-def ErrorHandler(error_name):
-  handler = gdal.PushErrorHandler(error_name)
-  try:
-    yield handler
-  finally:
-    gdal.PopErrorHandler()
+      'google3/third_party/gdal/autotest2/python/gcore/testdata',
+      filename,
+  )
 
 
 @contextlib.contextmanager
 def TestTemporaryDirectory(keep=False, prefix=None):
   tempdir_base = gdal.GetConfigOption('TMPDIR', tempfile.gettempdir())
   prefix = prefix or 'GdalAutotest2'
-  tempdir = tempfile.mkdtemp(prefix+'-', dir=tempdir_base)
+  tempdir = tempfile.mkdtemp(prefix + '-', dir=tempdir_base)
   try:
     yield tempdir
   finally:
@@ -69,11 +51,52 @@ def TestTemporaryDirectory(keep=False, prefix=None):
 
 
 @contextlib.contextmanager
-def GdalUnlinkWhenDone(filepath):
+def GdalUnlinkWhenDone(filepath: str) -> Generator[None, None, None]:
   try:
     yield
   finally:
     gdal.Unlink(filepath)
+
+
+@contextlib.contextmanager
+def VsimemCleanupDir(dirpath: str) -> Generator[str, None, None]:
+  try:
+    yield dirpath
+  finally:
+    gdal.RmdirRecursive(dirpath)
+
+
+def vsi_read_file_as_bytes(filepath: str, max_size: int) -> bytes:
+  """Return the contents of a VSI file as raw bytes.
+
+  Args:
+    filepath: Path to the VSI file to read.
+    max_size: Maximum number of bytes to read.
+
+  Raises:
+    IOError: If the file cannot be opened.
+  """
+  fh = gdal.VSIFOpenL(filepath, 'rb')
+  if fh is None:
+    raise IOError(f'Could not open file {filepath!r}')
+  try:
+    return gdal.VSIFReadL(1, max_size, fh)
+  finally:
+    gdal.VSIFCloseL(fh)
+
+
+def vsi_read_file_as_string(filepath: str, max_size: int) -> str:
+  """Return the contents of a VSI file as a UTF-8 string.
+
+  Args:
+    filepath: Path to the VSI file to read.
+    max_size: Maximum number of bytes to read.
+
+
+  Raises:
+    IOError: If the file cannot be opened.
+  """
+  return vsi_read_file_as_bytes(filepath, max_size).decode('utf-8')
 
 
 def SetupTestEnv():

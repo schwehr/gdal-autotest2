@@ -1,11 +1,10 @@
-#!/usr/bin/env python
 # Copyright 2015 Google Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -39,19 +38,21 @@
 
 Rewrite of:
 
-https://trac.osgeo.org/gdal/browser/trunk/autotest/gcore/vsizip.py
+https://github.com/OSGeo/gdal/blob/master/autotest/gcore/vsizip.py
 """
+
 import os
 import unittest
 
-
 from osgeo import gdal
-import unittest
-from autotest2.gcore import gcore_util
-from autotest2.gdrivers import gdrivers_util
+
+from google3.testing.pybase import googletest
+from google3.third_party.gdal.autotest2.python import gdaltest
+from google3.third_party.gdal.autotest2.python.gcore import gcore_util
+from google3.third_party.gdal.autotest2.python.gdrivers import gdrivers_util
 
 
-class ZipTest(unittest.TestCase):
+class ZipTest(gdaltest.TestCase):
 
   # Test 1.
   def testWriteMultipleFiles(self):
@@ -77,8 +78,7 @@ class ZipTest(unittest.TestCase):
       self.assertIsNotNone(subdir)
       self.assertNotEqual(gdal.VSIFCloseL(subdir), -1)
 
-      self.assertNotEqual(
-          gdal.Mkdir(subdir2_path, 0), -1)
+      self.assertNotEqual(gdal.Mkdir(subdir2_path, 0), -1)
 
       # Create 1st file.
       file1 = gdal.VSIFOpenL(file1_path, 'wb')
@@ -88,10 +88,11 @@ class ZipTest(unittest.TestCase):
 
       # Test that we cannot read a zip file being written.
       gdal.ErrorReset()
-      with gcore_util.ErrorHandler('CPLQuietErrorHandler'):
+      with gdal.quiet_errors():
         file1 = gdal.VSIFOpenL(file1_path, 'rb')
       self.assertEqual(
-          gdal.GetLastErrorMsg(), 'Cannot read a zip file being written')
+          gdal.GetLastErrorMsg(), 'Cannot read a zip file being written'
+      )
       self.assertIsNone(file1)
       gdal.ErrorReset()
 
@@ -99,14 +100,17 @@ class ZipTest(unittest.TestCase):
       file2 = gdal.VSIFOpenL(file2_path, 'wb')
       self.assertIsNotNone(file2)
       self.assertEqual(
-          gdal.VSIFWriteL(file2_str, 1, len(file2_str), file2), len(file2_str))
+          gdal.VSIFWriteL(file2_str, 1, len(file2_str), file2), len(file2_str)
+      )
       # Do not close so that we fail to write another file.
 
-      with gcore_util.ErrorHandler('CPLQuietErrorHandler'):
+      with gdal.quiet_errors():
         file3 = gdal.VSIFOpenL(file3_path, 'wb')
-      self.assertEqual(gdal.GetLastErrorMsg(),
-                       'Cannot create that_wont_work while another file is '
-                       'being written in the .zip')
+      self.assertEqual(
+          gdal.GetLastErrorMsg(),
+          'Cannot create that_wont_work while another file is '
+          'being written in the .zip',
+      )
       self.assertIsNone(file3)
       gdal.ErrorReset()
 
@@ -114,10 +118,10 @@ class ZipTest(unittest.TestCase):
       self.assertNotEqual(gdal.VSIFCloseL(zip_file), -1)
 
       # Try to access the now closed zip file from vsimem.
-      file1 = gdal.VSIFOpenL(file1_path, 'rb')
-      self.assertIsNotNone(file1)
-      self.assertEqual(gdal.VSIFReadL(1, 4, file1).decode('ASCII'), file1_str)
-      self.assertNotEqual(gdal.VSIFCloseL(file1), -1)
+      self.assertEqual(
+          gcore_util.vsi_read_file_as_string(file1_path, max_size=4),
+          file1_str,
+      )
 
     finally:
       self.assertEqual(gdal.Unlink(zip_actual), 0)
@@ -146,33 +150,36 @@ class ZipTest(unittest.TestCase):
       file2 = gdal.VSIFOpenL(file2_path, 'wb')
       self.assertIsNotNone(file2)
       self.assertEqual(
-          gdal.VSIFWriteL(file2_str, 1, len(file2_str), file2), len(file2_str))
+          gdal.VSIFWriteL(file2_str, 1, len(file2_str), file2), len(file2_str)
+      )
 
       # It cannot read the directory listing while file 2 is open for write.
       gdal.ErrorReset()
-      with gcore_util.ErrorHandler('CPLQuietErrorHandler'):
+      with gdal.quiet_errors():
         self.assertIsNone(gdal.ReadDir(zip_path))
       self.assertEqual(
-          gdal.GetLastErrorMsg(), 'Cannot read a zip file being written')
+          gdal.GetLastErrorMsg(), 'Cannot read a zip file being written'
+      )
 
       self.assertNotEqual(gdal.VSIFCloseL(file2), -1)
 
       # Now that the 2nd file is closed, it can read the contents.
-      self.assertEqual(
-          gdal.ReadDir(zip_path), ['foo.bar', 'bar.baz'])
+      self.assertEqual(gdal.ReadDir(zip_path), ['foo.bar', 'bar.baz'])
 
       # Verify that both files inside the zip contain the expected text.
-      file1 = gdal.VSIFOpenL(file1_path, 'rb')
-      self.assertIsNotNone(file1_path)
       self.assertEqual(
-          gdal.VSIFReadL(1, len(file1_str), file1).decode('ASCII'), file1_str)
-      self.assertNotEqual(gdal.VSIFCloseL(file1), -1)
+          gcore_util.vsi_read_file_as_string(
+              file1_path, max_size=len(file1_str)
+          ),
+          file1_str,
+      )
 
-      file2 = gdal.VSIFOpenL(file2_path, 'rb')
-      self.assertIsNotNone(file2_path)
       self.assertEqual(
-          gdal.VSIFReadL(1, len(file2_str), file2).decode('ASCII'), file2_str)
-      self.assertNotEqual(gdal.VSIFCloseL(file2), -1)
+          gcore_util.vsi_read_file_as_string(
+              file2_path, max_size=len(file2_str)
+          ),
+          file2_str,
+      )
 
     finally:
       self.assertEqual(gdal.Unlink(zip_actual), 0)
@@ -195,7 +202,8 @@ class ZipTest(unittest.TestCase):
         self.assertIsNotNone(dst)
         self.assertEqual(
             gdal.VSIFWriteL(file_strs[i], 1, len(file_strs[i]), dst),
-            len(file_strs[i]))
+            len(file_strs[i]),
+        )
         self.assertNotEqual(gdal.VSIFCloseL(dst), -1)
       self.assertNotEqual(gdal.VSIFCloseL(zip_file), -1)
 
@@ -205,7 +213,8 @@ class ZipTest(unittest.TestCase):
       self.assertIsNotNone(dst)
       self.assertEqual(
           gdal.VSIFWriteL(file_strs[2], 1, len(file_strs[2]), dst),
-          len(file_strs[2]))
+          len(file_strs[2]),
+      )
       self.assertNotEqual(gdal.VSIFCloseL(dst), -1)
 
       self.assertEqual(gdal.ReadDir(zip_path), file_strs)
@@ -217,9 +226,15 @@ class ZipTest(unittest.TestCase):
   def testReadRecursive(self):
     zip_path = '/vsizip/' + gcore_util.GetTestFilePath('testzip.zip')
 
-    expected = ['subdir/', 'subdir/subdir/', 'subdir/subdir/uint16.tif',
-                'subdir/subdir/test_rpc.txt', 'subdir/test_rpc.txt',
-                'test_rpc.txt', 'uint16.tif']
+    expected = [
+        'subdir/',
+        'subdir/subdir/',
+        'subdir/subdir/uint16.tif',
+        'subdir/subdir/test_rpc.txt',
+        'subdir/test_rpc.txt',
+        'test_rpc.txt',
+        'uint16.tif',
+    ]
     self.assertEqual(gdal.ReadDirRecursive(zip_path), expected)
 
   # Test 5.
@@ -262,11 +277,11 @@ class ZipTest(unittest.TestCase):
       dst = gdal.VSIFOpenL(file_path, 'wb')
       self.assertIsNotNone(dst)
       self.assertEqual(
-          gdal.VSIFWriteL(file_str, 1, len(file_str), dst),
-          len(file_str))
+          gdal.VSIFWriteL(file_str, 1, len(file_str), dst), len(file_str)
+      )
       self.assertNotEqual(gdal.VSIFCloseL(dst), -1)
 
-      with gcore_util.ErrorHandler('CPLQuietErrorHandler'):
+      with gdal.quiet_errors():
         dst = gdal.VSIFOpenL(file_path, 'wb')
       self.assertIsNone(dst)
       self.assertIn('foo.bar already exists', gdal.GetLastErrorMsg())
@@ -282,11 +297,11 @@ class ZipTest(unittest.TestCase):
     self.assertIsNotNone(dst)
     try:
       self.assertEqual(
-          gdal.VSIFWriteL(file_str, 1, len(file_str), dst),
-          len(file_str))
+          gdal.VSIFWriteL(file_str, 1, len(file_str), dst), len(file_str)
+      )
       self.assertNotEqual(gdal.VSIFCloseL(dst), -1)
 
-      with gcore_util.ErrorHandler('CPLQuietErrorHandler'):
+      with gdal.quiet_errors():
         dst = gdal.VSIFOpenL(file_path, 'wb')
       self.assertIsNone(dst)
       self.assertIn('foo.bar already exists', gdal.GetLastErrorMsg())
@@ -298,16 +313,21 @@ class ZipTest(unittest.TestCase):
   def testUtf8Filenames(self):
     zip_path = '/vsizip/' + gcore_util.GetTestFilePath('cp866_plus_utf8.zip')
 
-    self.assertEqual(gdal.ReadDir(zip_path),
-                     [u'\u0430\u0431\u0432\u0433\u0434\u0435',
-                      u'\u0436\u0437\u0438\u0439\u043a\u043b'])
+    self.assertEqual(
+        gdal.ReadDir(zip_path),
+        [
+            '\u0430\u0431\u0432\u0433\u0434\u0435',
+            '\u0436\u0437\u0438\u0439\u043a\u043b',
+        ],
+    )
 
   # Test 8.
   def testZip64(self):
     # Really needs the two vsizip modifiers.
     zip_file = os.path.join(
         '/vsizip/vsizip/' + gcore_util.GetTestFilePath('zero.bin.zip.zip'),
-        'zero.bin.zip')
+        'zero.bin.zip',
+    )
     self.assertEqual(gdal.VSIStatL(zip_file).size, 5000 * 1000 * 1000 + 1)
 
   # Test 9.
@@ -319,9 +339,9 @@ class ZipTest(unittest.TestCase):
     # TODO(schwehr): May need to copy all three files to a temp dir for
     #   Content Addressed Filesystems (CAS) filesystems that do not support
     #   relative links.
-    zip_path = (
-        '/vsizip/vsisparse/' +
-        gcore_util.GetTestFilePath('zero_stored.bin.xml.zip'))
+    zip_path = '/vsizip/vsisparse/' + gcore_util.GetTestFilePath(
+        'zero_stored.bin.xml.zip'
+    )
 
     file1_path = os.path.join(zip_path, 'zero.bin')
     file2_path = os.path.join(zip_path, 'hello.txt')
@@ -336,29 +356,35 @@ class ZipTest(unittest.TestCase):
     self.assertEqual(gdal.VSIFReadL(1, 1, src).decode('ascii'), '\x03')
     self.assertNotEqual(gdal.VSIFCloseL(src), -1)
 
-    src = gdal.VSIFOpenL(file2_path, 'rb')
-    self.assertIsNotNone(src)
-    self.assertEqual(gdal.VSIFReadL(1, 6, src).decode('ascii'), 'HELLO\n')
-    self.assertNotEqual(gdal.VSIFCloseL(src), -1)
+    self.assertEqual(
+        gcore_util.vsi_read_file_as_string(file2_path, max_size=6),
+        'HELLO\n',
+    )
 
   # Test 10. #5361
   @unittest.skip('TODO(schwehr): Why does this not work?')
   def testRecodeFilenames(self):
     zip_path = '/vsizip/' + gcore_util.GetTestFilePath('cp866.zip')
-    with gdrivers_util.ConfigOption('CPL_ZIP_ENCODING', 'CP866'):
+    with gdal.config_option('CPL_ZIP_ENCODING', 'CP866'):
       self.assertEqual(
           gdal.ReadDir(zip_path),
-          [u'\u0430\u0431\u0432\u0433\u0434\u0435',
-           u'\u0436\u0437\u0438\u0439\u043a\u043b'])
+          [
+              '\u0430\u0431\u0432\u0433\u0434\u0435',
+              '\u0436\u0437\u0438\u0439\u043a\u043b',
+          ],
+      )
 
   # Test 11. #5361
   def testDoNothingWithUtf8Names(self):
     zip_path = '/vsizip/' + gcore_util.GetTestFilePath('utf8.zip')
     self.assertEqual(
         gdal.ReadDir(zip_path),
-        [u'\u0430\u0431\u0432\u0433\u0434\u0435',
-         u'\u0436\u0437\u0438\u0439\u043a\u043b'])
+        [
+            '\u0430\u0431\u0432\u0433\u0434\u0435',
+            '\u0436\u0437\u0438\u0439\u043a\u043b',
+        ],
+    )
 
 
 if __name__ == '__main__':
-  unittest.main()
+  googletest.main()
