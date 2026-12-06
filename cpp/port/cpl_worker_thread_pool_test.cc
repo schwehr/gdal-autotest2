@@ -19,7 +19,6 @@
 
 #include <atomic>
 #include <memory>
-#include <numeric>
 #include <thread>  // NOLINT(build/c++11)
 #include <vector>
 
@@ -53,26 +52,33 @@ TEST(CplWorkerThreadPoolTest, SubmitJobsWorksAsExpected) {
   ASSERT_TRUE(pool.Setup(2, nullptr, nullptr));
   EXPECT_EQ(pool.GetThreadCount(), 2);
 
-  const auto job = [](void* data) { ++(*static_cast<int*>(data)); };
+  const auto job = [](void* data) {
+    static_cast<std::atomic<int>*>(data)->fetch_add(1,
+                                                    std::memory_order_relaxed);
+  };
 
   const int kNumJobs = 1000;
-  std::vector<int> data(kNumJobs);
+  auto data = std::make_unique<std::atomic<int>[]>(kNumJobs);
   std::vector<void*> data_pointers(kNumJobs);
-  std::vector<int> data_expected(kNumJobs);
 
   for (int i = 0; i < kNumJobs; ++i) {
-    data[i] = 0;
-    data_expected[i] = 1;
+    data[i].store(0, std::memory_order_relaxed);
     data_pointers[i] = &data[i];
   }
 
   pool.SubmitJobs(job, data_pointers);
 
   pool.WaitEvent();
-  EXPECT_GE(std::reduce(data.begin(), data.end()), 1);
+  int sum = 0;
+  for (int i = 0; i < kNumJobs; ++i) {
+    sum += data[i].load(std::memory_order_relaxed);
+  }
+  EXPECT_GE(sum, 1);
 
   pool.WaitCompletion();
-  EXPECT_EQ(data, data_expected);
+  for (int i = 0; i < kNumJobs; ++i) {
+    EXPECT_EQ(data[i].load(std::memory_order_relaxed), 1);
+  }
 }
 
 TEST(CplWorkerThreadPoolTest, DestructorWaitsForJobsToComplete) {
