@@ -331,7 +331,7 @@ TEST(ZarrV3CodecTest, TransposeCodec) {
   in_meta.oElt.nativeSize = 4;
   ZarrArrayMetadata out_meta;
 
-  // 1. Order = "C" (IsNoOp = true)
+  // 1. Deprecated string order = "C" (IsNoOp = true)
   {
     ZarrV3CodecTranspose codec;
     EXPECT_EQ("transpose", codec.GetName());
@@ -342,28 +342,41 @@ TEST(ZarrV3CodecTest, TransposeCodec) {
     cfg_c.Add("order", "C");
     EXPECT_TRUE(codec.InitFromConfiguration(cfg_c, in_meta, out_meta));
     EXPECT_TRUE(codec.IsNoOp());
+    EXPECT_EQ((std::vector<int>{0, 1}), codec.GetOrder());
   }
 
-  // 2. Order = "F" (IsNoOp = false)
+  // 2. Deprecated string order = "F" (IsNoOp = false)
   CPLJSONObject cfg_f;
   cfg_f.Add("order", "F");
   {
     ZarrV3CodecTranspose codec;
     EXPECT_TRUE(codec.InitFromConfiguration(cfg_f, in_meta, out_meta));
     EXPECT_FALSE(codec.IsNoOp());
+    EXPECT_EQ((std::vector<int>{1, 0}), codec.GetOrder());
     EXPECT_EQ((std::vector<size_t>{3, 2}), out_meta.anBlockSizes);
 
     auto clone = codec.Clone();
     ASSERT_NE(nullptr, clone);
   }
 
-  // 3. Order as array [1, 0]
+  // 3. Order as array [0, 1] and [1, 0] via GetConfiguration
   {
+    ZarrV3CodecTranspose no_op_codec;
+    CPLJSONObject cfg_c_arr =
+        ZarrV3CodecTranspose::GetConfiguration(std::vector<int>{0, 1});
+    EXPECT_TRUE(
+        no_op_codec.InitFromConfiguration(cfg_c_arr, in_meta, out_meta));
+    EXPECT_TRUE(no_op_codec.IsNoOp());
+    EXPECT_EQ((std::vector<int>{0, 1}), no_op_codec.GetOrder());
+    EXPECT_EQ((std::vector<size_t>{2, 3}), out_meta.anBlockSizes);
+
     ZarrV3CodecTranspose codec;
-    auto cfg_arr =
+    CPLJSONObject cfg_arr =
         ZarrV3CodecTranspose::GetConfiguration(std::vector<int>{1, 0});
     EXPECT_TRUE(codec.InitFromConfiguration(cfg_arr, in_meta, out_meta));
     EXPECT_FALSE(codec.IsNoOp());
+    EXPECT_EQ((std::vector<int>{1, 0}), codec.GetOrder());
+    EXPECT_EQ((std::vector<size_t>{3, 2}), out_meta.anBlockSizes);
   }
 
   // 4. Error branches in InitFromConfiguration

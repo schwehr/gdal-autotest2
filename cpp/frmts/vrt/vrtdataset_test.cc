@@ -1408,6 +1408,11 @@ TEST_F(VrtDatasetTest, MultiThreadedRasterIO) {
   // Multi-band downsampled read with non-nearest resampling algorithm routes
   // through GDALDataset::BandBasedRasterIO().
   {
+#if defined(THREAD_SANITIZER) || defined(__SANITIZE_THREAD__)
+    // TODO(schwehr): Re-enable multi-threaded TSan once upstream
+    // GDALRasterBlock::TakeLock()/Touch() block-cache race is fixed.
+    CPLConfigOptionSetter vrt_threads("VRT_NUM_THREADS", "1", false);
+#endif
     GDALRasterIOExtraArg sExtraArg;
     INIT_RASTERIO_EXTRA_ARG(sExtraArg);
     sExtraArg.eResampleAlg = GRIORA_Bilinear;

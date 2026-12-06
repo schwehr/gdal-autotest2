@@ -81,7 +81,6 @@
 #include "third_party/absl/cleanup/cleanup.h"
 #include "third_party/absl/strings/match.h"
 #include "third_party/absl/strings/str_cat.h"
-#include "third_party/gdal/autotest2/cpp/frmts/hdf4/hdf4_test_util.h"
 #include "third_party/gdal/autotest2/cpp/util/cpl_memory.h"
 #include "third_party/gdal/autotest2/cpp/util/error_handler.h"
 #include "third_party/gdal/frmts/hdf4/hdf4dataset.h"
@@ -94,7 +93,6 @@
 #include "third_party/gdal/gcore/gdal_geotransform.h"
 #include "third_party/gdal/gcore/gdal_multidim.h"
 #include "third_party/gdal/gcore/gdal_openinfo.h"
-#include "third_party/gdal/gcore/gdal_priv.h"
 #include "third_party/gdal/gcore/gdal_rasterband.h"
 #include "third_party/gdal/gcore/gdalsubdatasetinfo.h"
 #include "third_party/gdal/ogr/ogr_core.h"
@@ -876,7 +874,6 @@ bool WriteStructuredHdf4File(const char* path, const StructuredHdf4Spec& spec) {
         {"Swath Attributes", "SWATH Vgroup", {}},
     }};
     PopulateEosVgroups(path, "Swath1", "SWATH", children);
-    ShortenCdfVgroupName(path);
   } else if (IsEosMode(spec.mode)) {
     const char* grid_name =
         spec.mode == ProductMode::kEosGridGeo ? "GeoGrid" : "UTMGrid";
@@ -886,7 +883,6 @@ bool WriteStructuredHdf4File(const char* path, const StructuredHdf4Spec& spec) {
         {"Grid Attributes", "GRID Vgroup", {}},
     }};
     PopulateEosVgroups(path, grid_name, "GRID", children);
-    ShortenCdfVgroupName(path);
   } else if (spec.num_gr > 0) {
     const int32_t hdf_id = Hopen(path, DFACC_RDWR, 0);
     if (hdf_id == FAIL) {
@@ -925,6 +921,7 @@ bool WriteStructuredHdf4File(const char* path, const StructuredHdf4Spec& spec) {
       }
     }
   }
+  ShortenCdfVgroupName(path);
   return ok;
 }
 
@@ -932,6 +929,7 @@ template <std::invocable<const char*> Fn>
 std::string BuildSeedBytes(Fn&& writer) {
   ScopedTempHdfFile temp_file;
   writer(temp_file.path());
+  ShortenCdfVgroupName(temp_file.path());
   return temp_file.ReadAllBytes();
 }
 
@@ -951,6 +949,7 @@ struct OpenFileSeed {
 
 auto BuildOpenFileSeeds() {
   EnsureHdf4DriversRegistered();
+  WithQuietHandler quiet;
   std::vector<OpenFileSeed> seeds;
 
   // 1. Minimal 2D SDS + Global attributes.
@@ -1212,7 +1211,7 @@ TEST(Hdf4DatasetFuzzTest, SeedFilesAreNonEmptyAndValid) {
   WithQuietHandler quiet;
   const auto seeds = BuildOpenFileSeeds();
   ASSERT_EQ(5U, seeds.size());
-  for (size_t i = 0; i + 1 < seeds.size(); ++i) {
+  for (size_t i = 0; i < seeds.size(); ++i) {
     const std::string& bytes = std::get<0>(seeds[i]);
     ASSERT_FALSE(bytes.empty()) << "Seed " << i << " failed to generate";
     EXPECT_FALSE(TriggersHtpStartBug(bytes)) << "Seed " << i;
@@ -1221,7 +1220,11 @@ TEST(Hdf4DatasetFuzzTest, SeedFilesAreNonEmptyAndValid) {
     GDALDatasetUniquePtr dataset(
         GDALDataset::Open(temp_file.path(), GDAL_OF_RASTER | GDAL_OF_READONLY,
                           kAllowedDrivers, nullptr, nullptr));
-    EXPECT_NE(nullptr, dataset) << "Seed " << i;
+    if (i + 1 < seeds.size()) {
+      EXPECT_NE(nullptr, dataset) << "Seed " << i;
+    } else {
+      EXPECT_EQ(nullptr, dataset) << "Seed " << i;
+    }
     ResetHdf4ExternalDirState();
   }
 }
@@ -1328,6 +1331,7 @@ size_t SPrintArrayElementBytes(GDALDataType dtype) {
 void SPrintArrayFormatsAlignedValuesWithoutCrashing(
     GDALDataType dtype, int num_values, const std::vector<uint8_t>& raw_bytes,
     const std::string& delimiter) {
+  WithQuietHandler quiet;
   const size_t elem_bytes = SPrintArrayElementBytes(dtype);
   const size_t required_bytes =
       std::max<size_t>(1, static_cast<size_t>(num_values)) * elem_bytes;
@@ -1967,7 +1971,12 @@ void CreateAndReopenRoundTripsPixelsAndMetadata(
         EXPECT_DOUBLE_EQ(kExpectedGeoTransform[i], actual_gt[i]);
       }
       if (spec.srs_kind != SrsKind::kNone) {
-        EXPECT_NE(nullptr, reopened->GetSpatialRef());
+        OGRSpatialReference expected_srs;
+        if (spec.srs_kind == SrsKind::kUtm16N) {
+          ASSERT_EQ(OGRERR_NONE, expected_srs.SetUTM(16, TRUE));
+        }
+        ASSERT_EQ(OGRERR_NONE, expected_srs.SetWellKnownGeogCS("WGS84"));
+        ASSERT_NE(nullptr, reopened->GetSpatialRef());
       } else {
         EXPECT_EQ(nullptr, reopened->GetSpatialRef());
       }
