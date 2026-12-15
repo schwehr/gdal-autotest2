@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -27,7 +28,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
-#include <span>
+#include <span>  // NOLINT
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1880,6 +1881,232 @@ TEST(GDALRasterBandTest, StatisticsAllPaths) {
   }
 }
 
+TEST(GDALRasterBandTest, ComputeStatisticsEqualMeanSimdAndBlocks) {
+  // Regression test for b/593543058 (upstream GDAL #13543): verify that
+  // Float32/Float64 SIMD lane merges and block-to-global merges accumulate M2
+  // once whether a lane or block mean equals the running mean (including a
+  // zero-mean first block) or differs from it (no M2 double-counting).
+  struct FloatTypeCase {
+    GDALDataType data_type;
+    const char* optim_option;
+    double tolerance;
+  };
+  constexpr auto kFloatCases = std::to_array<FloatTypeCase>({
+      {.data_type = GDT_Float32,
+       .optim_option = "GDAL_STATS_USE_FLOAT32_OPTIM",
+       .tolerance = 1e-4},
+      {.data_type = GDT_Float64,
+       .optim_option = "GDAL_STATS_USE_FLOAT64_OPTIM",
+       .tolerance = 1e-12},
+  });
+
+  struct Stats {
+    double min = 0.0;
+    double max = 0.0;
+    double mean = 0.0;
+    double stddev = 0.0;
+  };
+  const auto compute_stats = [](GDALRasterBand* band, const char* optim_option,
+                                const char* optim_value) {
+    Stats stats;
+    CPLConfigOptionSetter setter(optim_option, optim_value,
+                                 /*bSetOnlyIfUndefined=*/false);
+    CPLErrorReset();
+    EXPECT_EQ(CE_None, band->ComputeStatistics(FALSE, &stats.min, &stats.max,
+                                               &stats.mean, &stats.stddev,
+                                               nullptr, nullptr));
+    EXPECT_EQ(CE_None, CPLGetLastErrorType());
+    EXPECT_STREQ("", CPLGetLastErrorMsg());
+    return stats;
+  };
+
+  // 1. Equal-mean SIMD lanes on a single 33x1 block: pixel 0 is 50.0, followed
+  // by 16x 0.0 and 16x 100.0 so every SIMD lane computes exact mean 50.0 with
+  // non-zero variance across Float32 (SSE2 stride 8 / 4 values per lane, AVX2
+  // stride 16 / 2 values per lane) and Float64 (SSE2 stride 4 / 8 values per
+  // lane, AVX2 stride 8 / 4 values per lane), with or without FMA.
+  constexpr int kSimdWidth = 33;
+  const double expected_simd_stddev = std::sqrt(80000.0 / kSimdWidth);
+  for (const FloatTypeCase& tc : kFloatCases) {
+    SCOPED_TRACE(GDALGetDataTypeName(tc.data_type));
+    auto ds = std::make_unique<TestDataset>(kSimdWidth, 1, GA_Update);
+    auto* band = new TestRasterBand(ds.get(), 1, tc.data_type, kSimdWidth, 1,
+                                    kSimdWidth, 1);
+    ds->AddTestBand(band);
+
+    std::array<double, kSimdWidth> row{};
+    row[0] = 50.0;
+    for (int x = 1; x < kSimdWidth; ++x) {
+      row[x] = (x <= 16) ? 0.0 : 100.0;
+    }
+    ASSERT_EQ(CE_None,
+              band->RasterIO(GF_Write, 0, 0, kSimdWidth, 1, row.data(),
+                             kSimdWidth, 1, GDT_Float64, 0, 0, nullptr));
+    ASSERT_EQ(CE_None, band->FlushCache());
+
+    const Stats opt = compute_stats(band, tc.optim_option, "YES");
+    EXPECT_DOUBLE_EQ(0.0, opt.min);
+    EXPECT_DOUBLE_EQ(100.0, opt.max);
+    EXPECT_NEAR(50.0, opt.mean, tc.tolerance);
+    EXPECT_NEAR(expected_simd_stddev, opt.stddev, tc.tolerance);
+
+    const Stats ref = compute_stats(band, tc.optim_option, "NO");
+    EXPECT_DOUBLE_EQ(ref.min, opt.min);
+    EXPECT_DOUBLE_EQ(ref.max, opt.max);
+    EXPECT_NEAR(ref.mean, opt.mean, tc.tolerance);
+    EXPECT_NEAR(ref.stddev, opt.stddev, tc.tolerance);
+  }
+
+  // 2. Multi-row 33x2 single block (with and without nodata) exercising all
+  // four <CHECK_MIN_NOT_SAME_AS_MAX, HAS_NODATA> SIMD instantiations on x86_64
+  // and mixing equal- and unequal-mean lanes with non-zero variance. Row 0
+  // enters CHECK_MIN_NOT_SAME_AS_MAX=true and leaves running mean exactly 50.0;
+  // row 1 enters CHECK_MIN_NOT_SAME_AS_MAX=false at iX=0, where even lanes have
+  // exact mean 50.0 (lane 0 hits the equal-mean merge) and odd lanes have exact
+  // mean 150.0 (lanes 1..N-1 hit the unequal-mean merge with non-zero M2).
+  constexpr double kNoData = -999.0;
+  for (const FloatTypeCase& tc : kFloatCases) {
+    SCOPED_TRACE(GDALGetDataTypeName(tc.data_type));
+    for (const bool has_nodata : {false, true}) {
+      SCOPED_TRACE(has_nodata ? "with_nodata" : "no_nodata");
+      auto ds = std::make_unique<TestDataset>(kSimdWidth, 2, GA_Update);
+      auto* band = new TestRasterBand(ds.get(), 1, tc.data_type, kSimdWidth, 2,
+                                      kSimdWidth, 2);
+      ds->AddTestBand(band);
+      if (has_nodata) {
+        band->has_nodata_ = true;
+        band->nodata_val_ = kNoData;
+      }
+
+      std::array<double, kSimdWidth> row0{};
+      row0[0] = 50.0;
+      for (int x = 1; x < kSimdWidth; ++x) {
+        row0[x] = (x <= 16) ? 0.0 : 100.0;
+      }
+      std::array<double, kSimdWidth> row1{};
+      for (int x = 0; x < 32; ++x) {
+        const double base = (x % 2 == 0) ? 0.0 : 100.0;
+        row1[x] = (x < 16) ? base : (base + 100.0);
+      }
+      row1[32] = has_nodata ? kNoData : 50.0;
+
+      ASSERT_EQ(CE_None,
+                band->RasterIO(GF_Write, 0, 0, kSimdWidth, 1, row0.data(),
+                               kSimdWidth, 1, GDT_Float64, 0, 0, nullptr));
+      ASSERT_EQ(CE_None,
+                band->RasterIO(GF_Write, 0, 1, kSimdWidth, 1, row1.data(),
+                               kSimdWidth, 1, GDT_Float64, 0, 0, nullptr));
+      ASSERT_EQ(CE_None, band->FlushCache());
+
+      int valid_count = 0;
+      double sum = 0.0;
+      for (const auto& r : {row0, row1}) {
+        for (const double v : r) {
+          if (has_nodata && v == kNoData) continue;
+          sum += v;
+          ++valid_count;
+        }
+      }
+      const double expected_mean = sum / valid_count;
+      double sum_sq = 0.0;
+      for (const auto& r : {row0, row1}) {
+        for (const double v : r) {
+          if (has_nodata && v == kNoData) continue;
+          const double d = v - expected_mean;
+          sum_sq += d * d;
+        }
+      }
+      const double expected_stddev = std::sqrt(sum_sq / valid_count);
+
+      const Stats opt = compute_stats(band, tc.optim_option, "YES");
+      EXPECT_DOUBLE_EQ(0.0, opt.min);
+      EXPECT_DOUBLE_EQ(200.0, opt.max);
+      EXPECT_NEAR(expected_mean, opt.mean, tc.tolerance);
+      EXPECT_NEAR(expected_stddev, opt.stddev, tc.tolerance);
+
+      const Stats ref = compute_stats(band, tc.optim_option, "NO");
+      EXPECT_DOUBLE_EQ(ref.min, opt.min);
+      EXPECT_DOUBLE_EQ(ref.max, opt.max);
+      EXPECT_NEAR(ref.mean, opt.mean, tc.tolerance);
+      EXPECT_NEAR(ref.stddev, opt.stddev, tc.tolerance);
+    }
+  }
+
+  // 3. Multi-block merges with non-zero per-block M2:
+  //    (a) zero-mean first block ([-10, 10]) + zero-mean second block ([-20,
+  //        20]),
+  //    (b) non-zero equal-mean blocks ([10, 30] and [0, 40], both mean 20.0),
+  //    (c) zero-mean first block ([-10, 10]) + different-mean second block
+  //        ([20, 40], mean 30.0) to cover the unequal-mean merge branch.
+  //    Using 2x1 blocks divides only by 2.0, avoiding Welford rounding drift so
+  //    dfBlockMean == dfMean triggers deterministically in (a) and (b).
+  //    GDT_Float32 enters the block-to-global merge path on all ISAs;
+  //    GDT_Float64 enters it on x86_64 and takes the generic scalar path on ARM
+  //    (bFloat64Optim is gated on __x86_64__ / _M_X64).
+  struct BlockCase {
+    double b0_low;
+    double b0_high;
+    double b1_low;
+    double b1_high;
+    double expected_mean;
+    double expected_variance;
+  };
+  constexpr auto kBlockCases = std::to_array<BlockCase>({
+      {.b0_low = -10.0,
+       .b0_high = 10.0,
+       .b1_low = -20.0,
+       .b1_high = 20.0,
+       .expected_mean = 0.0,
+       .expected_variance = 250.0},
+      {.b0_low = 10.0,
+       .b0_high = 30.0,
+       .b1_low = 0.0,
+       .b1_high = 40.0,
+       .expected_mean = 20.0,
+       .expected_variance = 250.0},
+      {.b0_low = -10.0,
+       .b0_high = 10.0,
+       .b1_low = 20.0,
+       .b1_high = 40.0,
+       .expected_mean = 15.0,
+       .expected_variance = 325.0},
+  });
+  constexpr int kBlockWidth = 2;
+  for (const FloatTypeCase& tc : kFloatCases) {
+    SCOPED_TRACE(GDALGetDataTypeName(tc.data_type));
+    for (const BlockCase& bc : kBlockCases) {
+      SCOPED_TRACE(bc.expected_mean);
+      auto ds = std::make_unique<TestDataset>(kBlockWidth, 2, GA_Update);
+      auto* band = new TestRasterBand(ds.get(), 1, tc.data_type, kBlockWidth, 2,
+                                      kBlockWidth, 1);
+      ds->AddTestBand(band);
+
+      std::array<double, kBlockWidth> block0 = {bc.b0_low, bc.b0_high};
+      std::array<double, kBlockWidth> block1 = {bc.b1_low, bc.b1_high};
+      ASSERT_EQ(CE_None,
+                band->RasterIO(GF_Write, 0, 0, kBlockWidth, 1, block0.data(),
+                               kBlockWidth, 1, GDT_Float64, 0, 0, nullptr));
+      ASSERT_EQ(CE_None,
+                band->RasterIO(GF_Write, 0, 1, kBlockWidth, 1, block1.data(),
+                               kBlockWidth, 1, GDT_Float64, 0, 0, nullptr));
+      ASSERT_EQ(CE_None, band->FlushCache());
+
+      const double expected_block_stddev = std::sqrt(bc.expected_variance);
+      const Stats opt = compute_stats(band, tc.optim_option, "YES");
+      EXPECT_DOUBLE_EQ(std::min(bc.b0_low, bc.b1_low), opt.min);
+      EXPECT_DOUBLE_EQ(std::max(bc.b0_high, bc.b1_high), opt.max);
+      EXPECT_DOUBLE_EQ(bc.expected_mean, opt.mean);
+      EXPECT_NEAR(expected_block_stddev, opt.stddev, tc.tolerance);
+
+      const Stats ref = compute_stats(band, tc.optim_option, "NO");
+      EXPECT_DOUBLE_EQ(ref.min, opt.min);
+      EXPECT_DOUBLE_EQ(ref.max, opt.max);
+      EXPECT_DOUBLE_EQ(ref.mean, opt.mean);
+      EXPECT_NEAR(ref.stddev, opt.stddev, tc.tolerance);
+    }
+  }
+}
+
 TEST(GDALRasterBandTest, ComputeRasterMinMaxAndLocationAllPaths) {
   auto ds = std::make_unique<TestDataset>(70, 4, GA_Update);
   auto* band = new TestRasterBand(ds.get(), 1, GDT_Byte, 70, 4, 32, 2);
@@ -1950,13 +2177,10 @@ TEST(GDALRasterBandTest, ComputeRasterMinMaxAndLocationAllPaths) {
     band_opt->has_nodata_ = true;
     band_opt->nodata_val_ = 20.0;
     band_opt->arbitrary_overviews_ = false;
-#if defined(__x86_64__) || defined(_M_X64)
+    minmax = {-1.0, -1.0};
     EXPECT_EQ(CE_None, band_opt->ComputeRasterMinMax(FALSE, minmax.data()));
-#else
-    if (opt_dt != GDT_Int16) {
-      EXPECT_EQ(CE_None, band_opt->ComputeRasterMinMax(FALSE, minmax.data()));
-    }
-#endif
+    EXPECT_DOUBLE_EQ(5.0, minmax[0]);
+    EXPECT_DOUBLE_EQ(90.0, minmax[1]);
     band_opt->arbitrary_overviews_ = true;
     EXPECT_EQ(CE_None, band_opt->ComputeRasterMinMax(TRUE, minmax.data()));
 
@@ -2012,9 +2236,10 @@ TEST(GDALRasterBandTest, ComputeRasterMinMaxAndLocationAllPaths) {
     // Block generic path without mask
     loop_band->custom_mask_band_ = nullptr;
     loop_band->custom_mask_flags_ = 0;
-#if defined(__x86_64__) || defined(_M_X64)
+    minmax = {-1.0, -1.0};
     EXPECT_EQ(CE_None, loop_band->ComputeRasterMinMax(FALSE, minmax.data()));
-#endif
+    EXPECT_DOUBLE_EQ(3.0, minmax[0]);
+    EXPECT_DOUBLE_EQ(19.0, minmax[1]);
 
     if (dt == GDT_Byte) {
       WithQuietHandler quiet;
@@ -2120,12 +2345,6 @@ TEST(GDALRasterBandTest, ComputeRasterMinMaxAndLocationAllPaths) {
       loop_band->SetMetadata(nullptr, "IMAGE_STRUCTURE");
     }
 
-#if defined(__x86_64__) || defined(_M_X64)
-    // Upstream third_party/gdal/gcore/gdal_minmax_element.hpp lines 277 & 303
-    // pass `(b == noDataValue) ? true : (a == noDataValue) ? false : a < b` to
-    // std::min_element, returning true for comp(noDataValue, noDataValue). On
-    // non-SSE2 ARM64 builds, libc++ hardening aborts (comp_ref_type.h:47:
-    // !__comp_(__l, __r)) whenever a buffer contains a pixel equal to nodata.
     if (dt == GDT_Byte) {
       double v_fill = 10.0;
       EXPECT_EQ(CE_None, loop_band->RasterIO(GF_Write, 0, 1, 1, 1, &v_fill, 1,
@@ -2171,7 +2390,6 @@ TEST(GDALRasterBandTest, ComputeRasterMinMaxAndLocationAllPaths) {
                     &loc_min, &loc_max, &min_x, &min_y, &max_x, &max_y));
       CPLErrorReset();
     }
-#endif
 
     // (b) Partial block (6x6 with 4x4 block) and custom mask band
     auto part_ds = std::make_unique<TestDataset>(6, 6, GA_Update);
@@ -2200,10 +2418,7 @@ TEST(GDALRasterBandTest, ComputeRasterMinMaxAndLocationAllPaths) {
                                                      nullptr, &max_x, &max_y));
   }
 
-#if defined(__x86_64__) || defined(_M_X64)
   // All nodata in ComputeRasterMinMaxLocation -> CE_Warning
-  // Guarded on non-x86_64 due to the same gdal_minmax_element.hpp lines 277 &
-  // 303 strict-weak-ordering comparator bug when pixels equal nodata.
   TestRasterBand loc_nd_band(nullptr, 1, GDT_Byte, 4, 4, 4, 4);
   EXPECT_EQ(CE_None, loc_nd_band.Fill(99));
   loc_nd_band.has_nodata_ = true;
@@ -2211,7 +2426,6 @@ TEST(GDALRasterBandTest, ComputeRasterMinMaxAndLocationAllPaths) {
   EXPECT_EQ(CE_Warning,
             loc_nd_band.ComputeRasterMinMaxLocation(&loc_min, &loc_max, &min_x,
                                                     &min_y, &max_x, &max_y));
-#endif
 }
 
 TEST(GDALRasterBandTest, RATMaskBandsAndColorTranslation) {
