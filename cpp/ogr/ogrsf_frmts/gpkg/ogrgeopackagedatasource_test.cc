@@ -14,36 +14,61 @@
 
 // Unit tests for GDALGeoPackageDataset.
 //
+// Google3 build caveats: HAVE_CURL, HAVE_SPATIALITE, and PAM_ENABLED are
+// disabled, WITHOUT_CPLDEBUG is enabled, and third_party/sqlite's rtree sets
+// SQLITE_VTAB_INNOCUOUS (so OGRSQLiteRTreeRequiresTrustedSchemaOn() is false).
+//
 // See also:
 //   https://github.com/OSGeo/gdal/blob/master/ogr/ogrsf_frmts/gpkg/ogrgeopackagedatasource.cpp
 //   https://gdal.org/drivers/vector/gpkg.html
 //   https://gdal.org/drivers/raster/gpkg.html
 
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>  // NOLINT
+#include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
 #include "third_party/absl/cleanup/cleanup.h"
+#include "third_party/absl/strings/match.h"
 #include "third_party/absl/strings/str_cat.h"
 #include "third_party/gdal/autotest2/cpp/util/error_handler.h"
+#include "third_party/gdal/autotest2/cpp/util/vsimem.h"
 #include "third_party/gdal/gcore/gdal.h"
 #include "third_party/gdal/gcore/gdal_dataset.h"
+#include "third_party/gdal/gcore/gdal_driver.h"
 #include "third_party/gdal/gcore/gdal_drivermanager.h"
 #include "third_party/gdal/gcore/gdal_frmts.h"
+#include "third_party/gdal/gcore/gdal_geotransform.h"
+#include "third_party/gdal/gcore/gdal_openinfo.h"
+#include "third_party/gdal/gcore/gdal_rasterband.h"
+#include "third_party/gdal/gcore/gdal_relationship.h"
+#include "third_party/gdal/ogr/ogr_api.h"
 #include "third_party/gdal/ogr/ogr_core.h"
 #include "third_party/gdal/ogr/ogr_feature.h"
 #include "third_party/gdal/ogr/ogr_geometry.h"
 #include "third_party/gdal/ogr/ogr_spatialref.h"
+#include "third_party/gdal/ogr/ogr_srs_api.h"
 #include "third_party/gdal/ogr/ogrsf_frmts/gpkg/gpkgmbtilescommon.h"
 #include "third_party/gdal/ogr/ogrsf_frmts/gpkg/ogr_geopackage.h"
 #include "third_party/gdal/ogr/ogrsf_frmts/gpkg/ogrgeopackageutility.h"
 #include "third_party/gdal/ogr/ogrsf_frmts/ogrsf_frmts.h"
 #include "third_party/gdal/port/cpl_conv.h"
 #include "third_party/gdal/port/cpl_error.h"
+#include "third_party/gdal/port/cpl_port.h"
 #include "third_party/gdal/port/cpl_string.h"
 #include "third_party/gdal/port/cpl_vsi.h"
 #include "third_party/sqlite/sqlite3.h"
@@ -65,6 +90,211 @@ class GDALGeoPackageDatasetTest : public ::testing::Test {
 
   static void TearDownTestSuite() { GDALDestroyDriverManager(); }
 };
+
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
+using ::testing::Not;
+using ::testing::UnorderedElementsAre;
+
+using SqliteStmtPtr =
+    std::unique_ptr<sqlite3_stmt,
+                    decltype([](sqlite3_stmt* s) { sqlite3_finalize(s); })>;
+
+// Upper bound on per-pixel absolute error when round-tripping the smooth 8-bit
+// gradient ([32, 224)) through lossy JPEG or WEBP tiles.
+constexpr int kMaxLossyTilePixelDiff = 20;
+
+std::string TestVsiDir(std::string_view name) {
+  return absl::StrCat("/vsimem/ogrgeopackagedatasource_test_", name);
+}
+
+std::vector<std::string> ListVsiDirEntries(const std::string& dir) {
+  std::vector<std::string> entries;
+  char** raw = VSIReadDir(dir.c_str());
+  if (raw == nullptr) {
+    return entries;
+  }
+  CPLStringList list(raw, /*bTakeOwnership=*/TRUE);
+  for (int i = 0; i < list.size(); ++i) {
+    std::string_view name(list[i]);
+    if (name != "." && name != "..") {
+      entries.emplace_back(name);
+    }
+  }
+  return entries;
+}
+
+std::vector<uint8_t> MakePatternBytes(int width, int height, uint8_t seed) {
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      pixels[static_cast<size_t>(y) * width + x] =
+          static_cast<uint8_t>((x * 5 + y * 9 + seed) % 256);
+    }
+  }
+  return pixels;
+}
+
+std::vector<uint8_t> MakeSmoothGradientBytes(int width, int height) {
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      // Scale to [32, 224) so the gradient never wraps mod 256 and has a 2x
+      // steeper Y slope than X slope (catching transposes as well as flips).
+      pixels[static_cast<size_t>(y) * width + x] =
+          static_cast<uint8_t>(32 + (x * 64) / width + (y * 128) / height);
+    }
+  }
+  return pixels;
+}
+
+void ReadFullByteRaster(GDALDataset* ds, std::vector<uint8_t>* out) {
+  ASSERT_NE(nullptr, ds);
+  const int w = ds->GetRasterXSize();
+  const int h = ds->GetRasterYSize();
+  out->assign(static_cast<size_t>(w) * h, 0xA5);
+  ASSERT_EQ(CE_None,
+            ds->GetRasterBand(1)->RasterIO(GF_Read, 0, 0, w, h, out->data(), w,
+                                           h, GDT_Byte, 0, 0));
+}
+
+void ExpectWebpHeader(const std::vector<uint8_t>& blob,
+                      std::string_view context = "") {
+  ASSERT_GE(blob.size(), 12u) << context;
+  EXPECT_EQ("RIFF",
+            std::string_view(reinterpret_cast<const char*>(blob.data()), 4))
+      << context;
+  EXPECT_EQ("WEBP",
+            std::string_view(reinterpret_cast<const char*>(blob.data() + 8), 4))
+      << context;
+}
+
+void ExpectMaxPixelDiff(const std::vector<uint8_t>& expected,
+                        const std::vector<uint8_t>& actual, int max_diff,
+                        std::string_view context = "") {
+  ASSERT_EQ(expected.size(), actual.size()) << context;
+  int observed = 0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const int diff =
+        std::abs(static_cast<int>(expected[i]) - static_cast<int>(actual[i]));
+    observed = std::max(observed, diff);
+  }
+  EXPECT_LE(observed, max_diff) << context;
+}
+
+void ExpectPointAt(OGRFeature* feat, double expected_x, double expected_y) {
+  ASSERT_NE(nullptr, feat);
+  const OGRGeometry* geom = feat->GetGeometryRef();
+  ASSERT_NE(nullptr, geom);
+  ASSERT_EQ(wkbPoint, wkbFlatten(geom->getGeometryType()));
+  EXPECT_DOUBLE_EQ(expected_x, geom->toPoint()->getX());
+  EXPECT_DOUBLE_EQ(expected_y, geom->toPoint()->getY());
+}
+
+void GetGpkgDb(GDALDataset* ds, sqlite3** out) {
+  ASSERT_NE(nullptr, ds);
+  auto* gds = dynamic_cast<GDALGeoPackageDataset*>(ds);
+  ASSERT_NE(nullptr, gds);
+  *out = gds->GetDB();
+  ASSERT_NE(nullptr, *out);
+}
+
+void ExecSql(sqlite3* db, const char* sql) {
+  ASSERT_NE(nullptr, db);
+  char* errmsg = nullptr;
+  const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &errmsg);
+  std::unique_ptr<char, decltype([](char* p) { sqlite3_free(p); })> err_guard(
+      errmsg);
+  ASSERT_EQ(SQLITE_OK, rc) << "SQL failed: " << sql
+                           << "\nError: " << (errmsg ? errmsg : "");
+}
+
+void PrepareAndStep(sqlite3* db, const char* sql, SqliteStmtPtr* out) {
+  ASSERT_NE(nullptr, db);
+  sqlite3_stmt* raw_stmt = nullptr;
+  ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(db, sql, -1, &raw_stmt, nullptr))
+      << sql;
+  out->reset(raw_stmt);
+  ASSERT_EQ(SQLITE_ROW, sqlite3_step(out->get())) << sql;
+}
+
+void QuerySingleInt(sqlite3* db, const char* sql, int* out) {
+  SqliteStmtPtr stmt;
+  ASSERT_NO_FATAL_FAILURE(PrepareAndStep(db, sql, &stmt));
+  *out = sqlite3_column_int(stmt.get(), 0);
+}
+
+void QuerySingleText(sqlite3* db, const char* sql, std::string* out) {
+  SqliteStmtPtr stmt;
+  ASSERT_NO_FATAL_FAILURE(PrepareAndStep(db, sql, &stmt));
+  const unsigned char* text = sqlite3_column_text(stmt.get(), 0);
+  ASSERT_NE(nullptr, text) << sql;
+  *out = reinterpret_cast<const char*>(text);
+}
+
+void QuerySingleBlob(sqlite3* db, const char* sql, std::vector<uint8_t>* out) {
+  SqliteStmtPtr stmt;
+  ASSERT_NO_FATAL_FAILURE(PrepareAndStep(db, sql, &stmt));
+  const auto* data =
+      static_cast<const uint8_t*>(sqlite3_column_blob(stmt.get(), 0));
+  const int size = sqlite3_column_bytes(stmt.get(), 0);
+  ASSERT_NE(nullptr, data) << sql;
+  ASSERT_GT(size, 0) << sql;
+  out->assign(data, data + size);
+}
+
+void ExpectSqliteDbConfig(sqlite3* db, int expected_defensive,
+                          int expected_trusted) {
+  ASSERT_NE(nullptr, db);
+  int defensive = -1;
+  ASSERT_EQ(SQLITE_OK,
+            sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, -1, &defensive));
+  EXPECT_EQ(expected_defensive, defensive);
+  int trusted = -1;
+  ASSERT_EQ(SQLITE_OK, sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, -1,
+                                         &trusted));
+  EXPECT_EQ(expected_trusted, trusted);
+}
+
+void CreatePointGpkg(const std::string& path, const char* layer_name,
+                     int code_value) {
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, drv);
+  GDALDatasetUniquePtr ds(
+      drv->Create(path.c_str(), 0, 0, 0, GDT_Unknown, nullptr));
+  ASSERT_NE(nullptr, ds);
+  OGRSpatialReference srs;
+  ASSERT_EQ(OGRERR_NONE, srs.importFromEPSG(4326));
+  OGRLayer* layer = ds->CreateLayer(layer_name, &srs, wkbPoint, nullptr);
+  ASSERT_NE(nullptr, layer);
+  OGRFieldDefn field("code", OFTInteger);
+  ASSERT_EQ(OGRERR_NONE, layer->CreateField(&field));
+  OGRFeature feat(layer->GetLayerDefn());
+  feat.SetField("code", code_value);
+  OGRPoint pt(10.0, 20.0);
+  feat.SetGeometry(&pt);
+  ASSERT_EQ(OGRERR_NONE, layer->CreateFeature(&feat));
+  ASSERT_EQ(CE_None, ds->Close());
+}
+
+void CreateByteRasterGpkg(const std::string& path, int size, uint8_t seed,
+                          const CPLStringList& opts = {}) {
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, drv);
+  GDALDatasetUniquePtr ds(
+      drv->Create(path.c_str(), size, size, 1, GDT_Byte, opts.List()));
+  ASSERT_NE(nullptr, ds);
+  OGRSpatialReference srs;
+  ASSERT_EQ(OGRERR_NONE, srs.importFromEPSG(4326));
+  ASSERT_EQ(CE_None, ds->SetSpatialRef(&srs));
+  GDALGeoTransform gt{0.0, 1.0, 0.0, static_cast<double>(size), 0.0, -1.0};
+  ASSERT_EQ(CE_None, ds->SetGeoTransform(gt));
+  std::vector<uint8_t> pixels = MakePatternBytes(size, size, seed);
+  ASSERT_EQ(CE_None, ds->GetRasterBand(1)->RasterIO(GF_Write, 0, 0, size, size,
+                                                    pixels.data(), size, size,
+                                                    GDT_Byte, 0, 0));
+  ASSERT_EQ(CE_None, ds->Close());
+}
 
 // ---------------------------------------------------------------------------
 // 1. Dataset Creation, Versions, Open Options, and Capabilities
@@ -185,13 +415,14 @@ TEST_F(GDALGeoPackageDatasetTest, SpatialReferenceManagement) {
   int srsid_null = gpkg_ds->GetSrsId(nullptr);
   EXPECT_EQ(99999, srsid_null);
 
-  // Custom SRS
+  // Custom SRS (including repeated WKT-match reuse lookup)
   OGRSpatialReference srs_custom;
   srs_custom.importFromProj4(
       "+proj=lcc +lat_1=49 +lat_2=44 +lat_0=46.5 +lon_0=3 +x_0=700000 "
       "+y_0=6600000 +ellps=GRS80 +units=m +no_defs");
   int srsid_custom = gpkg_ds->GetSrsId(&srs_custom);
   EXPECT_GE(srsid_custom, GDALGeoPackageDataset::FIRST_CUSTOM_SRSID);
+  EXPECT_EQ(srsid_custom, gpkg_ds->GetSrsId(&srs_custom));
 
   // Retrieval
   auto retrieved_srs = gpkg_ds->GetSpatialRef(srsid_4326);
@@ -931,8 +1162,22 @@ TEST_F(GDALGeoPackageDatasetTest, TransactionsSavepointsAndFixups) {
   ASSERT_NE(nullptr, reopened);
 
   // Test LaunderName
-  EXPECT_EQ("abc_def", GDALGeoPackageDataset::LaunderName("abc def"));
-  EXPECT_EQ("field_1", GDALGeoPackageDataset::LaunderName("field#1"));
+  struct LaunderCase {
+    std::string_view input;
+    std::string_view expected;
+  };
+  constexpr auto kLaunderCases = std::to_array<LaunderCase>({
+      {.input = "abc def", .expected = "abc_def"},
+      {.input = "field#1", .expected = "field_1"},
+      {.input = "123AbC-def", .expected = "abc_def"},
+      {.input = "123", .expected = "x123"},
+      {.input = "", .expected = ""},
+      {.input = "A_B9", .expected = "a_b9"},
+  });
+  for (const LaunderCase& tc : kLaunderCases) {
+    EXPECT_EQ(tc.expected,
+              GDALGeoPackageDataset::LaunderName(std::string(tc.input)));
+  }
 }
 
 TEST_F(GDALGeoPackageDatasetTest,
@@ -1989,6 +2234,10 @@ TEST_F(GDALGeoPackageDatasetTest, GetSrsIdEdgeCasesAndSqliteMasterBatchLoad) {
   srs_epoch.SetCoordinateEpoch(2022.5);
   int srsid_epoch = gds->GetSrsId(&srs_epoch);
   EXPECT_GT(srsid_epoch, 0);
+  EXPECT_EQ(srsid_epoch, gds->GetSrsId(&srs_epoch));
+  const auto fetched_epoch = gds->GetSpatialRef(srsid_epoch);
+  ASSERT_NE(nullptr, fetched_epoch);
+  EXPECT_DOUBLE_EQ(2022.5, fetched_epoch->GetCoordinateEpoch());
 
   // 4. Unnamed SRS (e.g. Proj4 string without name)
   OGRSpatialReference unnamed_srs;
@@ -1998,21 +2247,70 @@ TEST_F(GDALGeoPackageDatasetTest, GetSrsIdEdgeCasesAndSqliteMasterBatchLoad) {
   int srsid_unnamed = gds->GetSrsId(&unnamed_srs);
   EXPECT_GT(srsid_unnamed, 0);
 
-  // 5. OGR_GPKG_CHECK_SRS=YES branch and incompatible SRS warning
-  CPLSetThreadLocalConfigOption("OGR_GPKG_CHECK_SRS", "YES");
-  OGRSpatialReference srs_check;
-  srs_check.importFromEPSG(4326);
-  EXPECT_GT(gds->GetSrsId(&srs_check), 0);
-
+  // 5. OGR_GPKG_CHECK_SRS compatibility checks for existing and unused EPSG
+  //    codes claiming mismatched definitions.
   {
-    WithQuietHandler quiet;
-    OGRSpatialReference srs_bad_epsg;
-    srs_bad_epsg.importFromEPSG(4326);
-    srs_bad_epsg.SetLinearUnits("foot", 0.3048);
-    srs_bad_epsg.SetAuthority("GEODCRS", "EPSG", 4326);
-    EXPECT_GT(gds->GetSrsId(&srs_bad_epsg), 0);
+    CPLConfigOptionSetter check("OGR_GPKG_CHECK_SRS", "YES", false);
+    OGRSpatialReference srs_check;
+    srs_check.importFromEPSG(4326);
+    EXPECT_EQ(4326, gds->GetSrsId(&srs_check));
   }
-  CPLSetThreadLocalConfigOption("OGR_GPKG_CHECK_SRS", nullptr);
+  OGRSpatialReference fake_4326;
+  ASSERT_EQ(OGRERR_NONE, fake_4326.SetWellKnownGeogCS("NAD27"));
+  ASSERT_EQ(OGRERR_NONE, fake_4326.SetAuthority("GEOGCS", "EPSG", 4326));
+  {
+    CPLConfigOptionSetter no_check("OGR_GPKG_CHECK_SRS", "NO", false);
+    EXPECT_EQ(4326, gds->GetSrsId(&fake_4326));
+  }
+  {
+    CPLConfigOptionSetter check("OGR_GPKG_CHECK_SRS", "YES", false);
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    const int new_id = gds->GetSrsId(&fake_4326);
+    EXPECT_GE(new_id, GDALGeoPackageDataset::FIRST_CUSTOM_SRSID);
+    EXPECT_EQ(CE_Warning, CPLGetLastErrorType());
+    EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("not compatible"));
+
+    OGRSpatialReference fake_32631;
+    ASSERT_EQ(OGRERR_NONE, fake_32631.importFromEPSG(32632));
+    ASSERT_EQ(OGRERR_NONE, fake_32631.SetAuthority("PROJCS", "EPSG", 32631));
+    CPLErrorReset();
+    const int new_unused_id = gds->GetSrsId(&fake_32631);
+    EXPECT_NE(32631, new_unused_id);
+    EXPECT_GE(new_unused_id, GDALGeoPackageDataset::FIRST_CUSTOM_SRSID);
+    EXPECT_EQ(CE_Warning, CPLGetLastErrorType());
+    EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("official definition"));
+    CPLErrorReset();
+  }
+
+  // 6. Fresh GPKG epoch SRS lookup registers gpkg_crs_wkt_1_1 epoch extension.
+  {
+    ScopedVsiDir dir(TestVsiDir("epoch_ext"));
+    const std::string ep_path = dir.Path("epoch.gpkg");
+    GDALDatasetUniquePtr ep_ds(
+        drv->Create(ep_path.c_str(), 0, 0, 0, GDT_Unknown, nullptr));
+    ASSERT_NE(nullptr, ep_ds);
+    auto* ep_gds = dynamic_cast<GDALGeoPackageDataset*>(ep_ds.get());
+    ASSERT_NE(nullptr, ep_gds);
+    OGRSpatialReference epoch_srs;
+    ASSERT_EQ(OGRERR_NONE, epoch_srs.importFromEPSG(9000));
+    epoch_srs.SetCoordinateEpoch(2023.5);
+    const int epoch_id = ep_gds->GetSrsId(&epoch_srs);
+    EXPECT_GE(epoch_id, 0);
+    EXPECT_EQ(epoch_id, ep_gds->GetSrsId(&epoch_srs));
+    const auto fetched = ep_gds->GetSpatialRef(epoch_id);
+    ASSERT_NE(nullptr, fetched);
+    EXPECT_DOUBLE_EQ(2023.5, fetched->GetCoordinateEpoch());
+    int epoch_ext = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        QuerySingleInt(ep_gds->GetDB(),
+                       "SELECT COUNT(*) FROM gpkg_extensions "
+                       "WHERE table_name = 'gpkg_spatial_ref_sys' "
+                       "AND column_name = 'epoch' "
+                       "AND extension_name = 'gpkg_crs_wkt_1_1';",
+                       &epoch_ext));
+    EXPECT_EQ(1, epoch_ext);
+  }
 }
 
 TEST_F(GDALGeoPackageDatasetTest, ManyLayersThresholdAndMasterContent) {
@@ -2294,13 +2592,23 @@ TEST_F(GDALGeoPackageDatasetTest, RasterAncillaryAndOpenRasterModes) {
         "VALUES ('gpkg_ancillary_test');",
         nullptr, nullptr);
 
+    auto* gds = dynamic_cast<GDALGeoPackageDataset*>(ds.get());
+    ASSERT_NE(nullptr, gds);
+    ASSERT_TRUE(gds->CreateColumnsTableAndColumnConstraintsTablesIfNecessary());
+    ASSERT_NO_FATAL_FAILURE(
+        ExecSql(gds->GetDB(),
+                "INSERT INTO gpkg_data_columns (table_name, column_name) "
+                "VALUES ('gpkg_ancillary_test', 'tile_data');"));
+
     ds->ExecuteSQL(
-        "CREATE TABLE layer_styles (f_table_name TEXT, styleName TEXT);",
+        "CREATE TABLE layer_styles (f_table_name TEXT, "
+        "f_geometry_column TEXT, styleName TEXT);",
         nullptr, nullptr);
     ds->ExecuteSQL(
-        "INSERT INTO layer_styles (f_table_name, styleName) VALUES "
-        "('gpkg_ancillary_test', 'style1');",
+        "INSERT INTO layer_styles (f_table_name, f_geometry_column, styleName) "
+        "VALUES ('gpkg_ancillary_test', NULL, 'style1');",
         nullptr, nullptr);
+    EXPECT_TRUE(gds->HasQGISLayerStyles());
 
     ds->ExecuteSQL(
         "CREATE TABLE gpkgext_relations (relation_name TEXT, base_table_name "
@@ -2322,9 +2630,48 @@ TEST_F(GDALGeoPackageDatasetTest, RasterAncillaryAndOpenRasterModes) {
 
     // Rename raster table: hits all HasGriddedCoverageAncillaryTable,
     // HasQGISLayerStyles, HasGpkgextRelationsTable
-    ds->ExecuteSQL("ALTER TABLE gpkg_ancillary_test RENAME TO ras_renamed",
-                   nullptr, nullptr);
-
+    CPLErrorReset();
+    OGRLayer* rename_res =
+        ds->ExecuteSQL("ALTER TABLE gpkg_ancillary_test RENAME TO ras_renamed",
+                       nullptr, nullptr);
+    ds->ReleaseResultSet(rename_res);
+    EXPECT_EQ(nullptr, rename_res);
+    EXPECT_EQ(CE_None, CPLGetLastErrorType());
+    std::string dc_table;
+    std::string style_table;
+    ASSERT_NO_FATAL_FAILURE(QuerySingleText(
+        gds->GetDB(), "SELECT table_name FROM gpkg_data_columns;", &dc_table));
+    ASSERT_NO_FATAL_FAILURE(QuerySingleText(
+        gds->GetDB(), "SELECT f_table_name FROM layer_styles;", &style_table));
+    EXPECT_EQ("ras_renamed", dc_table);
+    EXPECT_EQ("ras_renamed", style_table);
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  {
+    GDALDatasetUniquePtr ro(
+        GDALDataset::Open(path.c_str(), GDAL_OF_RASTER | GDAL_OF_READONLY));
+    ASSERT_NE(nullptr, ro);
+    auto* gds = dynamic_cast<GDALGeoPackageDataset*>(ro.get());
+    ASSERT_NE(nullptr, gds);
+    EXPECT_EQ(nullptr, gds->GetRasterLayerDataset("gpkg_ancillary_test"));
+    GDALDataset* renamed_ds = gds->GetRasterLayerDataset("ras_renamed");
+    ASSERT_NE(nullptr, renamed_ds);
+    std::vector<uint8_t> pixels;
+    ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(renamed_ds, &pixels));
+    EXPECT_EQ(std::vector<uint8_t>(512u * 512u, 50), pixels);
+    std::string dc_table;
+    std::string style_table;
+    ASSERT_NO_FATAL_FAILURE(QuerySingleText(
+        gds->GetDB(), "SELECT table_name FROM gpkg_data_columns;", &dc_table));
+    ASSERT_NO_FATAL_FAILURE(QuerySingleText(
+        gds->GetDB(), "SELECT f_table_name FROM layer_styles;", &style_table));
+    EXPECT_EQ("ras_renamed", dc_table);
+    EXPECT_EQ("ras_renamed", style_table);
+  }
+  {
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(path.c_str(), GDAL_OF_RASTER | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
     // Delete raster table: hits HasGriddedCoverageAncillaryTable deletion
     ds->ExecuteSQL("DROP TABLE ras_renamed", nullptr, nullptr);
   }
@@ -2687,25 +3034,69 @@ TEST_F(GDALGeoPackageDatasetTest, LegacyVersionsSubdatasetsAndSqlErrorPaths) {
       ds_f32_png.reset();
     }
 
-    // Subdataset syntax open failures
+    // Subdataset syntax open failures. HAVE_CURL is compiled out in google3
+    // (so /vsicurl/ fails locally without network access);
+    // CPL_VSIL_CURL_ALLOWED_FILENAME also blocks network access if built with
+    // libcurl.
     EXPECT_EQ(nullptr, GDALDataset::Open("GPKG"));
     EXPECT_EQ(nullptr, GDALDataset::Open("GPKG:/vsimem/no_colon.gpkg"));
     EXPECT_EQ(nullptr, GDALDataset::Open("GPKG:C:/fake/path.gpkg:table"));
     EXPECT_EQ(nullptr,
               GDALDataset::Open(
                   "GPKG:/vsicurl/http://example.com/a:b/test.gpkg:tbl"));
+    {
+      CPLConfigOptionSetter block_curl("CPL_VSIL_CURL_ALLOWED_FILENAME",
+                                       "__none__", false);
+      struct BadOpenCase {
+        const char* name;
+        CPLErr expected_err;
+        CPLErrorNum expected_err_no;
+        std::string_view expected_substr;
+      };
+      // "GPKG:" intentionally returns FALSE without emitting a CPLError in
+      // GDALGeoPackageDataset::Open().
+      constexpr auto kBadOpens = std::to_array<BadOpenCase>({
+          {.name = "GPKG:",
+           .expected_err = CE_None,
+           .expected_err_no = CPLE_None,
+           .expected_substr = ""},
+          {.name = "GPKG:/vsicurl/https://example.invalid/a:b/x.gpkg:t",
+           .expected_err = CE_Failure,
+           .expected_err_no = CPLE_OpenFailed,
+           .expected_substr = "unable to open database file"},
+      });
+      WithQuietHandler quiet;
+      for (const BadOpenCase& tc : kBadOpens) {
+        CPLErrorReset();
+        GDALOpenInfo info(tc.name, GDAL_OF_READONLY, nullptr);
+        GDALGeoPackageDataset ds;
+        EXPECT_EQ(FALSE, ds.Open(&info, "")) << tc.name;
+        EXPECT_EQ(tc.expected_err, CPLGetLastErrorType()) << tc.name;
+        EXPECT_EQ(tc.expected_err_no, CPLGetLastErrorNo()) << tc.name;
+        if (!tc.expected_substr.empty()) {
+          EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr(tc.expected_substr))
+              << tc.name;
+        }
+      }
+      CPLErrorReset();
+    }
 
-    // .gpkg.zip dataset creation and open
-    const std::string path_zip = "/vsimem/gpkg_booster.gpkg.zip";
-    absl::Cleanup cl_zip = [&path_zip] { VSIUnlink(path_zip.c_str()); };
-    auto ds_zip = std::unique_ptr<GDALDataset>(
-        drv->Create(path_zip.c_str(), 0, 0, 0, GDT_Unknown, nullptr));
-    if (ds_zip) {
-      ds_zip->CreateLayer("zlyr", nullptr, wkbPoint, nullptr);
-      ds_zip.reset();
-      auto ds_zip_ro = std::unique_ptr<GDALDataset>(
-          GDALDataset::Open(path_zip.c_str(), GDAL_OF_VECTOR));
-      if (ds_zip_ro) ds_zip_ro.reset();
+    // .gpkg.zip dataset creation and open with feature read-back.
+    {
+      ScopedVsiDir zip_dir(TestVsiDir("zip_roundtrip"));
+      const std::string tmp_dir = zip_dir.Subdir("tmp");
+      CPLConfigOptionSetter tmpdir("CPL_TMPDIR", tmp_dir.c_str(), false);
+      const std::string path_zip = zip_dir.Path("archive.gpkg.zip");
+      ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(path_zip, "zlyr", 123));
+      GDALDatasetUniquePtr ds_zip_ro(GDALDataset::Open(
+          path_zip.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY));
+      ASSERT_NE(nullptr, ds_zip_ro);
+      OGRLayer* layer = ds_zip_ro->GetLayerByName("zlyr");
+      ASSERT_NE(nullptr, layer);
+      OGRFeatureUniquePtr feat(layer->GetNextFeature());
+      ASSERT_NE(nullptr, feat);
+      EXPECT_EQ(123, feat->GetFieldAsInteger("code"));
+      ASSERT_NO_FATAL_FAILURE(ExpectPointAt(feat.get(), 10.0, 20.0));
     }
 
     // Raster tiling scheme error branches
@@ -3374,8 +3765,1723 @@ TEST_F(GDALGeoPackageDatasetTest, LegacyVersionsSubdatasetsAndSqlErrorPaths) {
   }
 }
 
-// TODO: b/335317901 - Cover remaining OOM/sqlite3 allocation failure and
-// /vsicurl/ branches in ogrgeopackagedatasource.cpp.
+TEST_F(GDALGeoPackageDatasetTest, ReadOnlyHardeningViaConfigOption) {
+  constexpr char kPath[] = "/vsimem/test_gpkg_ro_hardening.gpkg";
+  absl::Cleanup unlink_cleanup = [kPath] { VSIUnlink(kPath); };
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, drv);
+
+  auto create_gpkg = [&](const char* path) {
+    GDALDatasetUniquePtr ds(
+        drv->Create(path, 0, 0, 0, GDT_Unknown, nullptr));
+    ASSERT_NE(nullptr, ds);
+    ASSERT_NE(nullptr, ds->CreateLayer("pts", nullptr, wkbPoint, nullptr));
+    auto* gpkg_ds = dynamic_cast<GDALGeoPackageDataset*>(ds.get());
+    ASSERT_NE(nullptr, gpkg_ds);
+    sqlite3* db = gpkg_ds->GetDB();
+    ASSERT_NE(nullptr, db);
+    ASSERT_EQ(SQLITE_OK,
+              sqlite3_exec(db,
+                           "CREATE VIEW v_unsafe_gpkg AS "
+                           "SELECT gdal_get_pixel_value('', 1, 'pixel', 0, 0)"
+                           " AS p;",
+                           nullptr, nullptr, nullptr));
+    ASSERT_EQ(CE_None, ds->Close());
+  };
+  ASSERT_NO_FATAL_FAILURE(create_gpkg(kPath));
+
+  auto has_virtual_ogr = [](sqlite3* db) {
+    sqlite3_stmt* raw_stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "PRAGMA module_list;", -1, &raw_stmt,
+                           nullptr) != SQLITE_OK) {
+      return false;
+    }
+    std::unique_ptr<sqlite3_stmt,
+                    decltype([](sqlite3_stmt* s) { sqlite3_finalize(s); })>
+        stmt(raw_stmt);
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+      const unsigned char* text = sqlite3_column_text(stmt.get(), 0);
+      if (text != nullptr &&
+          std::string_view(reinterpret_cast<const char*>(text)) ==
+              "VirtualOGR") {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto check_open = [&](const char* path, unsigned int flags,
+                        int expected_defensive, int expected_trusted,
+                        bool expect_readonly = false) {
+    CPLConfigOptionSetter allow_vogr("OGR_SQLITE_STATIC_VIRTUAL_OGR", "YES",
+                                       false);
+    GDALDatasetUniquePtr ds(GDALDataset::Open(path, GDAL_OF_VECTOR | flags));
+    ASSERT_NE(nullptr, ds);
+    EXPECT_STREQ("YES",
+                 CPLGetConfigOption("OGR_SQLITE_STATIC_VIRTUAL_OGR", nullptr));
+    auto* gpkg_ds = dynamic_cast<GDALGeoPackageDataset*>(ds.get());
+    ASSERT_NE(nullptr, gpkg_ds);
+    sqlite3* db = gpkg_ds->GetDB();
+    ASSERT_NE(nullptr, db);
+    if (expect_readonly) {
+      EXPECT_EQ(1, sqlite3_db_readonly(db, "main"));
+    }
+
+    int defensive = -1;
+    ASSERT_EQ(SQLITE_OK,
+              sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, -1,
+                                &defensive));
+    EXPECT_EQ(expected_defensive, defensive);
+    if (expected_trusted >= 0) {
+      int trusted = -1;
+      ASSERT_EQ(SQLITE_OK,
+                sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, -1,
+                                  &trusted));
+      EXPECT_EQ(expected_trusted, trusted);
+    }
+    if (expected_trusted == 0) {
+      EXPECT_FALSE(has_virtual_ogr(db));
+      WithQuietHandler quiet;
+      CPLErrorReset();
+      OGRLayer* res =
+          ds->ExecuteSQL("SELECT * FROM v_unsafe_gpkg", nullptr, nullptr);
+      absl::Cleanup release_res = [&] {
+        if (res != nullptr) ds->ReleaseResultSet(res);
+      };
+      EXPECT_EQ(nullptr, res);
+      EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+      EXPECT_THAT(CPLGetLastErrorMsg(),
+                  ::testing::HasSubstr("unsafe use of gdal_get_pixel_value"));
+      CPLErrorReset();
+    }
+    ASSERT_EQ(CE_None, ds->Close());
+  };
+
+  // Default (unset): read-only keeps upstream SQLite defaults.
+  ASSERT_NO_FATAL_FAILURE(check_open(kPath, GDAL_OF_READONLY, 0, 1));
+
+  // OGR_SQLITE_HARDEN_READ_ONLY=YES hardens read-only opens (including silent
+  // chmod 0444 downgrades from GDAL_OF_UPDATE) and leaves write opens open.
+  CPLConfigOptionSetter harden("OGR_SQLITE_HARDEN_READ_ONLY", "YES", false);
+  ASSERT_NO_FATAL_FAILURE(check_open(kPath, GDAL_OF_READONLY, 1, 0));
+  ASSERT_NO_FATAL_FAILURE(check_open(kPath, GDAL_OF_UPDATE, 0, -1));
+
+  if (geteuid() != 0) {
+    const std::string disk_gpkg =
+        (std::filesystem::path(::testing::TempDir()) /
+         "test_gpkg_ro_downgrade.gpkg")
+            .string();
+    absl::Cleanup cleanup_disk = [&] {
+      chmod(disk_gpkg.c_str(), 0644);
+      VSIUnlink(disk_gpkg.c_str());
+    };
+    ASSERT_NO_FATAL_FAILURE(create_gpkg(disk_gpkg.c_str()));
+    ASSERT_EQ(0, chmod(disk_gpkg.c_str(), 0444));
+    const std::string prefixed = "GPKG:" + disk_gpkg;
+    ASSERT_NO_FATAL_FAILURE(
+        check_open(prefixed.c_str(), GDAL_OF_UPDATE, 1, 0, true));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Upstream OpenOrCreateDB, ReOpenDB, and Remaining Datasource Coverage
+// ---------------------------------------------------------------------------
+
+TEST_F(GDALGeoPackageDatasetTest, OpenOrCreateDBDefaultsAndReadOnlyDowngrade) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("open_or_create_db"));
+  const std::string path = dir.Path("main.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(path, "pts", 11));
+
+  auto check_open = [](const std::string& target, unsigned int flags,
+                       int expected_defensive, int expected_trusted,
+                       int expected_readonly) {
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(target.c_str(), GDAL_OF_VECTOR | flags));
+    ASSERT_NE(nullptr, ds) << target;
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectSqliteDbConfig(db, expected_defensive, expected_trusted));
+    EXPECT_EQ(expected_readonly, sqlite3_db_readonly(db, "main"));
+    int recursive_triggers = -1;
+    ASSERT_NO_FATAL_FAILURE(
+        QuerySingleInt(db, "PRAGMA recursive_triggers;", &recursive_triggers));
+    EXPECT_EQ(1, recursive_triggers);
+    ASSERT_EQ(CE_None, ds->Close());
+  };
+
+  // 1. Default upstream SQLite settings on :gdal for RO and RW opens.
+  ASSERT_NO_FATAL_FAILURE(check_open(path, GDAL_OF_READONLY, 0, 1, 1));
+  ASSERT_NO_FATAL_FAILURE(check_open(path, GDAL_OF_UPDATE, 0, 1, 0));
+
+  // 2. Explicit lowercase trusted_schema in OGR_SQLITE_PRAGMA is preserved.
+  //    (Note: the strstr("trusted_schema") short-circuit cannot be
+  //    distinguished here while OGRSQLiteRTreeRequiresTrustedSchemaOn() is
+  //    false.)
+  {
+    CPLConfigOptionSetter pragma("OGR_SQLITE_PRAGMA",
+                                 "cache_size=-512,trusted_schema=0", false);
+    ASSERT_NO_FATAL_FAILURE(check_open(path, GDAL_OF_READONLY, 0, 0, 1));
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    ASSERT_NO_FATAL_FAILURE(ExpectSqliteDbConfig(db, 0, 0));
+    int cache_size = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        QuerySingleInt(db, "PRAGMA cache_size;", &cache_size));
+    EXPECT_EQ(-512, cache_size);
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+
+  // 3. Silent read-only downgrade of a chmod 0444 file via GPKG: prefix under
+  //    GDAL_OF_UPDATE preserves upstream defaults. Skipped (without
+  //    GTEST_SKIP()) when running as root or when TempDir() contains ':'
+  //    (which breaks GPKG:<path> token splitting).
+  const std::string disk_path = (std::filesystem::path(::testing::TempDir()) /
+                                 "ogrgeopackagedatasource_ro_downgrade.gpkg")
+                                    .string();
+  if (geteuid() != 0 && !absl::StrContains(disk_path, ':')) {
+    absl::Cleanup cleanup_disk = [&disk_path] {
+      chmod(disk_path.c_str(), 0644);
+      VSIUnlink(disk_path.c_str());
+      VSIUnlink(absl::StrCat(disk_path, "-wal").c_str());
+      VSIUnlink(absl::StrCat(disk_path, "-shm").c_str());
+      VSIUnlink(absl::StrCat(disk_path, "-journal").c_str());
+    };
+    ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(disk_path, "pts", 5));
+    ASSERT_EQ(0, chmod(disk_path.c_str(), 0444));
+    ASSERT_NO_FATAL_FAILURE(
+        check_open(absl::StrCat("GPKG:", disk_path), GDAL_OF_UPDATE, 0, 1, 1));
+  }
+}
+
+TEST_F(GDALGeoPackageDatasetTest, OpenOrCreateDBPreludeStatements) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("prelude_statements"));
+  const std::string path = dir.Path("main.gpkg");
+  const std::string aux_path = dir.Path("aux.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(path, "pts", 11));
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(aux_path, "pts", 99));
+
+  {
+    CPLStringList opts;
+    opts.SetNameValue("PRELUDE_STATEMENTS",
+                      absl::StrCat("PRAGMA cache_size=-2048; ATTACH DATABASE '",
+                                   aux_path, "' AS aux;")
+                          .c_str());
+    GDALDatasetUniquePtr ds(GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR,
+                                              nullptr, opts.List(), nullptr));
+    ASSERT_NE(nullptr, ds);
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    int cache_size = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        QuerySingleInt(db, "PRAGMA cache_size;", &cache_size));
+    EXPECT_EQ(-2048, cache_size);
+    int aux_code = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        QuerySingleInt(db, "SELECT code FROM aux.pts;", &aux_code));
+    EXPECT_EQ(99, aux_code);
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  {
+    CPLStringList bad_opts;
+    bad_opts.SetNameValue("PRELUDE_STATEMENTS", "NOT VALID SQL SYNTAX;");
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    GDALDatasetUniquePtr ds(GDALDataset::Open(
+        path.c_str(), GDAL_OF_VECTOR, nullptr, bad_opts.List(), nullptr));
+    EXPECT_EQ(nullptr, ds);
+    EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+    EXPECT_EQ(CPLE_AppDefined, CPLGetLastErrorNo());
+    EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("syntax"));
+    CPLErrorReset();
+  }
+}
+
+TEST_F(GDALGeoPackageDatasetTest, ReOpenDBViaSchemaRewrite) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("reopen_db"));
+  const std::string path = dir.Path("rewrite.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(path, "pts", 42));
+
+  {
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    ASSERT_NO_FATAL_FAILURE(
+        ExecSql(db,
+                "CREATE TEMP TABLE reopen_probe (x INTEGER);"
+                "PRAGMA recursive_triggers = 0;"));
+    OGRLayer* layer = ds->GetLayerByName("pts");
+    ASSERT_NE(nullptr, layer);
+    const int idx = layer->GetLayerDefn()->GetFieldIndex("code");
+    ASSERT_GE(idx, 0);
+    // Changing field type outside a transaction rewrites sqlite_master and
+    // calls GDALGeoPackageDataset::ReOpenDB().
+    OGRFieldDefn new_field("code", OFTString);
+    ASSERT_EQ(OGRERR_NONE,
+              layer->AlterFieldDefn(idx, &new_field, ALTER_TYPE_FLAG));
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    int probe_count = -1;
+    ASSERT_NO_FATAL_FAILURE(
+        QuerySingleInt(db,
+                       "SELECT COUNT(*) FROM sqlite_temp_master "
+                       "WHERE name = 'reopen_probe';",
+                       &probe_count));
+    EXPECT_EQ(0, probe_count);
+    int recursive_triggers = -1;
+    ASSERT_NO_FATAL_FAILURE(
+        QuerySingleInt(db, "PRAGMA recursive_triggers;", &recursive_triggers));
+    EXPECT_EQ(1, recursive_triggers);
+    std::string geom_type;
+    ASSERT_NO_FATAL_FAILURE(QuerySingleText(
+        db, "SELECT ST_GeometryType(geom) FROM pts;", &geom_type));
+    EXPECT_EQ("POINT", geom_type);
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+
+  GDALDatasetUniquePtr reopened(
+      GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY));
+  ASSERT_NE(nullptr, reopened);
+  OGRLayer* layer = reopened->GetLayerByName("pts");
+  ASSERT_NE(nullptr, layer);
+  EXPECT_EQ(OFTString, layer->GetLayerDefn()->GetFieldDefn(0)->GetType());
+  OGRFeatureUniquePtr feat(layer->GetNextFeature());
+  ASSERT_NE(nullptr, feat);
+  EXPECT_STREQ("42", feat->GetFieldAsString("code"));
+  ASSERT_NO_FATAL_FAILURE(ExpectPointAt(feat.get(), 10.0, 20.0));
+}
+
+TEST_F(GDALGeoPackageDatasetTest, OpenIntegrityCheck) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("open_integrity_check"));
+  const std::string valid_path = dir.Path("valid.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(valid_path, "pts", 7));
+  CPLConfigOptionSetter check("OGR_GPKG_INTEGRITY_CHECK", "YES", false);
+  EXPECT_NE(nullptr, GDALDatasetUniquePtr(GDALDataset::Open(valid_path.c_str(),
+                                                            GDAL_OF_VECTOR)));
+
+  const std::string bad_chk_path = dir.Path("bad_check.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(bad_chk_path, "pts", 7));
+  {
+    GDALDatasetUniquePtr ds(GDALDataset::Open(bad_chk_path.c_str(),
+                                              GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    // Dropping an index entry directly from sqlite_master leaves an orphaned
+    // B-tree page so the schema stays readable while PRAGMA integrity_check
+    // fails.
+    ASSERT_NO_FATAL_FAILURE(
+        ExecSql(db,
+                "CREATE TABLE t_orphan (x INTEGER);"
+                "CREATE INDEX idx_orphan ON t_orphan(x);"
+                "INSERT INTO t_orphan VALUES (1);"
+                "PRAGMA writable_schema = ON;"
+                "DELETE FROM sqlite_master WHERE name = 'idx_orphan';"
+                "PRAGMA writable_schema = OFF;"));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  WithQuietHandler quiet;
+  CPLErrorReset();
+  {
+    // Call Open() directly so we inspect CPLGetLastErrorMsg() before
+    // ~GDALGeoPackageDataset() clears or overwrites it.
+    GDALOpenInfo info(bad_chk_path.c_str(), GDAL_OF_VECTOR, nullptr);
+    GDALGeoPackageDataset ds;
+    EXPECT_EQ(FALSE, ds.Open(&info, ""));
+    EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+    EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("integrity_check"));
+  }
+  CPLErrorReset();
+}
+
+TEST_F(GDALGeoPackageDatasetTest, OpenForeignKeyCheck) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("open_fk_check"));
+  const std::string fk_path = dir.Path("fk.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(fk_path, "pts", 1));
+  {
+    CPLConfigOptionSetter check("OGR_GPKG_FOREIGN_KEY_CHECK", "YES", false);
+    EXPECT_NE(nullptr, GDALDatasetUniquePtr(
+                           GDALDataset::Open(fk_path.c_str(), GDAL_OF_VECTOR)));
+  }
+  {
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(fk_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    ASSERT_NO_FATAL_FAILURE(
+        ExecSql(db,
+                "PRAGMA foreign_keys = OFF;"
+                "CREATE TABLE p (id INTEGER PRIMARY KEY);"
+                "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER "
+                "REFERENCES p(id));"
+                "INSERT INTO c VALUES (1, 999);"));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  CPLConfigOptionSetter check("OGR_GPKG_FOREIGN_KEY_CHECK", "YES", false);
+  WithQuietHandler quiet;
+  CPLErrorReset();
+  EXPECT_EQ(nullptr, GDALDatasetUniquePtr(
+                         GDALDataset::Open(fk_path.c_str(), GDAL_OF_VECTOR)));
+  EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+  EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("foreign_key_check"));
+  CPLErrorReset();
+}
+
+TEST_F(GDALGeoPackageDatasetTest, OpenMissingContentsTable) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("open_missing_contents"));
+  const std::string missing_path = dir.Path("missing_contents.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(missing_path, "pts", 1));
+  {
+    GDALDatasetUniquePtr ds(GDALDataset::Open(missing_path.c_str(),
+                                              GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    ASSERT_NO_FATAL_FAILURE(
+        ExecSql(db, "PRAGMA foreign_keys = OFF; DROP TABLE gpkg_contents;"));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  WithQuietHandler quiet;
+  CPLErrorReset();
+  EXPECT_EQ(nullptr, GDALDatasetUniquePtr(GDALDataset::Open(
+                         missing_path.c_str(), GDAL_OF_VECTOR)));
+  EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+  EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("is missing"));
+  CPLErrorReset();
+}
+
+TEST_F(GDALGeoPackageDatasetTest, OpenEmptyVectorDataset) {
+  ScopedVsiDir dir(TestVsiDir("open_empty_vector"));
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, drv);
+  const std::string empty_path = dir.Path("empty.gpkg");
+  {
+    GDALDatasetUniquePtr ds(
+        drv->Create(empty_path.c_str(), 0, 0, 0, GDT_Unknown, nullptr));
+    ASSERT_NE(nullptr, ds);
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  EXPECT_EQ(nullptr,
+            GDALDatasetUniquePtr(GDALDataset::Open(
+                empty_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY)));
+  EXPECT_NE(nullptr, GDALDatasetUniquePtr(GDALDataset::Open(
+                         empty_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE)));
+}
+
+TEST_F(GDALGeoPackageDatasetTest, OpenMultiRasterTableAndLimit) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("open_multi_raster"));
+  const std::string mr_path = dir.Path("multi_raster.gpkg");
+  {
+    CPLStringList o1;
+    o1.SetNameValue("RASTER_TABLE", "r1");
+    o1.SetNameValue("RASTER_IDENTIFIER", "First");
+    ASSERT_NO_FATAL_FAILURE(CreateByteRasterGpkg(mr_path, 32, 10, o1));
+    CPLStringList o2;
+    o2.SetNameValue("APPEND_SUBDATASET", "YES");
+    o2.SetNameValue("RASTER_TABLE", "r2");
+    ASSERT_NO_FATAL_FAILURE(CreateByteRasterGpkg(mr_path, 16, 55, o2));
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(mr_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    ASSERT_NO_FATAL_FAILURE(
+        ExecSql(db,
+                "UPDATE gpkg_contents SET identifier = NULL "
+                "WHERE table_name = 'r2';"));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  {
+    CPLStringList opts;
+    opts.SetNameValue("TABLE", "r2");
+    GDALDatasetUniquePtr ds(GDALDataset::Open(mr_path.c_str(), GDAL_OF_RASTER,
+                                              nullptr, opts.List(), nullptr));
+    ASSERT_NE(nullptr, ds);
+    EXPECT_EQ(16, ds->GetRasterXSize());
+    EXPECT_EQ(16, ds->GetRasterYSize());
+    std::vector<uint8_t> pixels;
+    ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(ds.get(), &pixels));
+    EXPECT_EQ(MakePatternBytes(16, 16, 55), pixels);
+  }
+  {
+    GDALDatasetUniquePtr ds(GDALDataset::Open(mr_path.c_str(), GDAL_OF_RASTER));
+    ASSERT_NE(nullptr, ds);
+    EXPECT_STREQ("r2", CSLFetchNameValue(ds->GetMetadata("SUBDATASETS"),
+                                         "SUBDATASET_2_DESC"));
+  }
+  {
+    CPLConfigOptionSetter limit("OGR_TABLE_LIMIT", "1", false);
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    GDALDatasetUniquePtr ds(GDALDataset::Open(mr_path.c_str(), GDAL_OF_RASTER));
+    ASSERT_NE(nullptr, ds);
+    EXPECT_EQ(CE_Warning, CPLGetLastErrorType());
+    EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("OGR_TABLE_LIMIT"));
+    EXPECT_NE(nullptr, CSLFetchNameValue(ds->GetMetadata("SUBDATASETS"),
+                                         "SUBDATASET_1_NAME"));
+    EXPECT_EQ(nullptr, CSLFetchNameValue(ds->GetMetadata("SUBDATASETS"),
+                                         "SUBDATASET_2_NAME"));
+    CPLErrorReset();
+  }
+}
+
+TEST_F(GDALGeoPackageDatasetTest, OpenListAllTablesDiscovery) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("open_list_all_tables"));
+  const std::string disc_path = dir.Path("discovery.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(disc_path, "pts", 1));
+  {
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(disc_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    ASSERT_NO_FATAL_FAILURE(ExecSql(
+        db,
+        "PRAGMA foreign_keys = OFF;"
+        "INSERT INTO gpkg_contents (table_name, data_type, srs_id) "
+        "VALUES ('ghost', 'attributes', 0);"
+        "CREATE TABLE multi (fid INTEGER PRIMARY KEY, g1 BLOB, g2 BLOB);"
+        "INSERT INTO gpkg_contents (table_name, data_type, srs_id) "
+        "VALUES ('multi', 'features', 4326);"
+        "DROP TABLE gpkg_geometry_columns;"
+        "CREATE TABLE gpkg_geometry_columns (table_name TEXT, "
+        "column_name TEXT, geometry_type_name TEXT, srs_id INTEGER, "
+        "z INTEGER, m INTEGER);"
+        "INSERT INTO gpkg_geometry_columns VALUES "
+        "('pts', 'geom', 'POINT', 4326, 0, 0),"
+        "('multi', 'g1', 'POINT', 4326, 0, 0),"
+        "('multi', 'g2', 'POINT', 4326, 0, 0);"
+        "CREATE TABLE rel_map (base_id INTEGER, related_id INTEGER);"
+        "CREATE TABLE gpkgext_relations (id INTEGER PRIMARY KEY, "
+        "base_table_name TEXT, base_primary_column TEXT, "
+        "related_table_name TEXT, related_primary_column TEXT, "
+        "relation_name TEXT, mapping_table_name TEXT);"
+        "INSERT INTO gpkgext_relations (base_table_name, "
+        "base_primary_column, related_table_name, "
+        "related_primary_column, relation_name, mapping_table_name) "
+        "VALUES ('pts', 'fid', 'pts', 'fid', 'features', 'rel_map');"));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  CPLStringList opts;
+  opts.SetNameValue("LIST_ALL_TABLES", "YES");
+  GDALDatasetUniquePtr ds;
+  {
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    ds.reset(GDALDataset::Open(disc_path.c_str(), GDAL_OF_VECTOR, nullptr,
+                               opts.List(), nullptr));
+    EXPECT_EQ(CE_Warning, CPLGetLastErrorType());
+    EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("ghost"));
+    CPLErrorReset();
+  }
+  ASSERT_NE(nullptr, ds);
+  EXPECT_EQ(nullptr, ds->GetLayerByName("ghost"));
+  EXPECT_NE(nullptr, ds->GetLayerByName("multi (g1)"));
+  EXPECT_NE(nullptr, ds->GetLayerByName("multi (g2)"));
+  int rel_map_count = 0;
+  for (int i = 0; i < ds->GetLayerCount(); ++i) {
+    if (std::string_view(ds->GetLayer(i)->GetName()) == "rel_map") {
+      ++rel_map_count;
+    }
+  }
+  EXPECT_EQ(1, rel_map_count);
+}
+
+TEST_F(GDALGeoPackageDatasetTest, FieldDomainUpdateDeleteAndInference) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("field_domains"));
+  const std::string path = dir.Path("dom.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(path, "pts", 1));
+
+  auto make_coded = [](const char* name, const char* desc, const char* code,
+                       const char* label) {
+    std::vector<OGRCodedValue> vals;
+    vals.reserve(2);
+    vals.push_back({CPLStrdup(code), CPLStrdup(label)});
+    vals.push_back({nullptr, nullptr});
+    return std::make_unique<OGRCodedFieldDomain>(name, desc, OFTString,
+                                                 OFSTNone, std::move(vals));
+  };
+
+  {
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    // 1. No gpkg_data_column_constraints table yet.
+    EXPECT_THAT(ds->GetFieldDomainNames(), IsEmpty());
+
+    std::string reason;
+    ASSERT_TRUE(ds->AddFieldDomain(
+        make_coded("status", "Initial", "A", "Alpha"), reason))
+        << reason;
+
+    // 2. Non-existent update and delete fail cleanly.
+    //    GDALGeoPackageDataset::UpdateFieldDomain() literally reports
+    //    "The domain should already exist to be updated".
+    EXPECT_FALSE(
+        ds->UpdateFieldDomain(make_coded("nope", "", "1", "One"), reason));
+    EXPECT_THAT(reason, HasSubstr("already exist"));
+    EXPECT_FALSE(ds->DeleteFieldDomain("nope", reason));
+    EXPECT_THAT(reason, HasSubstr("does not exist"));
+
+    // 3. Valid update replaces codes and description.
+    ASSERT_TRUE(ds->UpdateFieldDomain(
+        make_coded("status", "Updated", "B", "Beta"), reason))
+        << reason;
+
+    // 4. Failing update (unsupported OFTDateTime range) rolls back.
+    OGRField lo{};
+    OGRField hi{};
+    OGR_RawField_SetUnset(&lo);
+    OGR_RawField_SetUnset(&hi);
+    auto bad_range = std::make_unique<OGRRangeFieldDomain>(
+        "status", "Bad", OFTDateTime, OFSTNone, lo, true, hi, true);
+    reason.clear();
+    EXPECT_FALSE(ds->UpdateFieldDomain(std::move(bad_range), reason));
+    EXPECT_THAT(reason, HasSubstr("numeric"));
+    const OGRFieldDomain* kept = ds->GetFieldDomain("status");
+    ASSERT_NE(nullptr, kept);
+    EXPECT_EQ(OFDT_CODED, kept->GetDomainType());
+    EXPECT_EQ("Updated", kept->GetDescription());
+
+    // 5. Real + Integer column inference and NULL metadata row. Use '5.5' so
+    //    OFTInteger proves column inference rather than enum-value fallback.
+    OGRLayer* layer = ds->GetLayerByName("pts");
+    ASSERT_NE(nullptr, layer);
+    OGRFieldDefn f_real("r", OFTReal);
+    ASSERT_EQ(OGRERR_NONE, layer->CreateField(&f_real));
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    ASSERT_NO_FATAL_FAILURE(
+        ExecSql(db,
+                "CREATE TABLE dc_tmp (table_name TEXT, column_name TEXT, "
+                "constraint_name TEXT);"
+                "INSERT INTO dc_tmp VALUES (NULL, 'r', 'num_dom'), "
+                "('pts', 'r', 'num_dom'), ('pts', 'code', 'num_dom');"
+                "DROP TABLE gpkg_data_columns;"
+                "ALTER TABLE dc_tmp RENAME TO gpkg_data_columns;"
+                "INSERT INTO gpkg_data_column_constraints "
+                "(constraint_name, constraint_type, value) VALUES "
+                "('num_dom', 'enum', '5.5');"));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+
+  // 6. Read-only dataset verifies persisted update, inference, and rejects
+  //    mutations.
+  {
+    GDALDatasetUniquePtr ro(
+        GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY));
+    ASSERT_NE(nullptr, ro);
+    EXPECT_THAT(ro->GetFieldDomainNames(),
+                UnorderedElementsAre("num_dom", "status"));
+    const auto* coded =
+        dynamic_cast<const OGRCodedFieldDomain*>(ro->GetFieldDomain("status"));
+    ASSERT_NE(nullptr, coded);
+    EXPECT_EQ("Updated", coded->GetDescription());
+    ASSERT_NE(nullptr, coded->GetEnumeration());
+    EXPECT_STREQ("B", coded->GetEnumeration()[0].pszCode);
+    EXPECT_STREQ("Beta", coded->GetEnumeration()[0].pszValue);
+    EXPECT_EQ(nullptr, coded->GetEnumeration()[1].pszCode);
+
+    const OGRFieldDomain* num_dom = ro->GetFieldDomain("num_dom");
+    ASSERT_NE(nullptr, num_dom);
+    EXPECT_EQ(OFTInteger, num_dom->GetFieldType());
+
+    std::string reason;
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    EXPECT_FALSE(
+        ro->UpdateFieldDomain(make_coded("status", "X", "C", "C"), reason));
+    EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+    EXPECT_EQ(CPLE_NotSupported, CPLGetLastErrorNo());
+    CPLErrorReset();
+    EXPECT_FALSE(ro->DeleteFieldDomain("status", reason));
+    EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+    EXPECT_EQ(CPLE_NotSupported, CPLGetLastErrorNo());
+    CPLErrorReset();
+  }
+
+  // 7. DeleteFieldDomain removes the domain and its _domain_description row.
+  {
+    GDALDatasetUniquePtr rw(
+        GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, rw);
+    std::string reason;
+    ASSERT_TRUE(rw->DeleteFieldDomain("status", reason)) << reason;
+    EXPECT_EQ(nullptr, rw->GetFieldDomain("status"));
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(rw.get(), &db));
+    int remaining = -1;
+    ASSERT_NO_FATAL_FAILURE(QuerySingleInt(
+        db,
+        "SELECT COUNT(*) FROM gpkg_data_column_constraints "
+        "WHERE constraint_name IN ('status', '_status_domain_description');",
+        &remaining));
+    EXPECT_EQ(0, remaining);
+    ASSERT_EQ(CE_None, rw->Close());
+  }
+  {
+    GDALDatasetUniquePtr ro(
+        GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY));
+    ASSERT_NE(nullptr, ro);
+    EXPECT_THAT(ro->GetFieldDomainNames(), UnorderedElementsAre("num_dom"));
+    EXPECT_EQ(nullptr, ro->GetFieldDomain("status"));
+  }
+}
+
+TEST_F(GDALGeoPackageDatasetTest, RelatedTablesNullColumnsAndUpdateDefaults) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("related_tables"));
+  const std::string path = dir.Path("rel.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(path, "pts", 1));
+
+  // 1. NULL columns in gpkgext_relations emit warnings and are skipped.
+  {
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    ASSERT_NO_FATAL_FAILURE(ExecSql(
+        db,
+        "CREATE TABLE map_tbl (base_id INTEGER, related_id INTEGER);"
+        "CREATE TABLE gpkgext_relations (id INTEGER PRIMARY KEY, "
+        "base_table_name TEXT, base_primary_column TEXT, "
+        "related_table_name TEXT, related_primary_column TEXT, "
+        "relation_name TEXT, mapping_table_name TEXT);"
+        "INSERT INTO gpkgext_relations (base_table_name, base_primary_column, "
+        "related_table_name, related_primary_column, relation_name, "
+        "mapping_table_name) VALUES "
+        "(NULL, 'fid', 'pts', 'fid', 'features', 'map_tbl'), "
+        "('pts', NULL, 'pts', 'fid', 'features', 'map_tbl'), "
+        "('pts', 'fid', NULL, 'fid', 'features', 'map_tbl'), "
+        "('pts', 'fid', 'pts', NULL, 'features', 'map_tbl'), "
+        "('pts', 'fid', 'pts', 'fid', NULL, 'map_tbl'), "
+        "('pts', 'fid', 'pts', 'fid', 'features', NULL), "
+        "('pts', 'fid', 'pts', 'fid', 'attributes', 'map_tbl'), "
+        "('pts', 'fid', 'pts', 'fid', 'tiles', 'map_tbl'), "
+        "('pts', 'fid', 'pts', 'fid', 'custom_kind', 'map_tbl');"));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+
+  {
+    GDALDatasetUniquePtr ro(
+        GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY));
+    ASSERT_NE(nullptr, ro);
+    std::vector<std::string> names;
+    {
+      ScopedErrorCapturer capturer;
+      names = ro->GetRelationshipNames();
+      constexpr auto kNullCols = std::to_array<std::string_view>({
+          "base_table_name",
+          "base_primary_column",
+          "related_table_name",
+          "related_primary_column",
+          "relation_name",
+          "mapping_table_name",
+      });
+      ASSERT_EQ(kNullCols.size(), capturer.messages().size());
+      for (size_t i = 0; i < kNullCols.size(); ++i) {
+        EXPECT_EQ(CE_Warning, capturer.types()[i]) << "row " << i;
+        EXPECT_THAT(capturer.messages()[i], HasSubstr("Could not retrieve"))
+            << "row " << i;
+        EXPECT_THAT(capturer.messages()[i], HasSubstr(kNullCols[i]))
+            << "row " << i;
+      }
+    }
+    EXPECT_THAT(names, UnorderedElementsAre("pts_pts_attributes",
+                                            "pts_pts_tiles", "custom_kind"));
+    ASSERT_NE(nullptr, ro->GetRelationship("pts_pts_attributes"));
+    EXPECT_EQ("attributes",
+              ro->GetRelationship("pts_pts_attributes")->GetRelatedTableType());
+    ASSERT_NE(nullptr, ro->GetRelationship("pts_pts_tiles"));
+    EXPECT_EQ("tiles",
+              ro->GetRelationship("pts_pts_tiles")->GetRelatedTableType());
+    ASSERT_NE(nullptr, ro->GetRelationship("custom_kind"));
+    EXPECT_EQ("features",
+              ro->GetRelationship("custom_kind")->GetRelatedTableType());
+  }
+
+  // 2. UpdateRelationship rejects invalid relationship and defaults empty type.
+  const std::string upd_path = dir.Path("rel_upd.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(upd_path, "pts", 1));
+  {
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(upd_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    std::string reason;
+    auto rel = std::make_unique<GDALRelationship>("pts_pts_media", "pts", "pts",
+                                                  GRC_MANY_TO_MANY);
+    rel->SetLeftTableFields({"fid"});
+    rel->SetRightTableFields({"fid"});
+    rel->SetRelatedTableType("media");
+    ASSERT_TRUE(ds->AddRelationship(std::move(rel), reason)) << reason;
+
+    auto bad_upd = std::make_unique<GDALRelationship>("pts_pts_media", "pts",
+                                                      "pts", GRC_MANY_TO_MANY);
+    bad_upd->SetLeftTableFields({"missing_col"});
+    bad_upd->SetRightTableFields({"fid"});
+    reason.clear();
+    EXPECT_FALSE(ds->UpdateRelationship(std::move(bad_upd), reason));
+    EXPECT_THAT(reason, HasSubstr("missing_col"));
+    EXPECT_NE(nullptr, ds->GetRelationship("pts_pts_media"));
+
+    // Upstream quirk: leaving related_table_type empty defaults it to
+    // "features" in GDALGeoPackageDataset::UpdateRelationship() and regenerates
+    // the relationship name from "pts_pts_media" to "pts_pts_features" in
+    // GDALGeoPackageDataset::GenerateNameForRelationship().
+    auto def_upd = std::make_unique<GDALRelationship>("pts_pts_media", "pts",
+                                                      "pts", GRC_MANY_TO_MANY);
+    def_upd->SetLeftTableFields({"fid"});
+    def_upd->SetRightTableFields({"fid"});
+    def_upd->SetMappingTableName("pts_pts");
+    EXPECT_TRUE(ds->UpdateRelationship(std::move(def_upd), reason)) << reason;
+    EXPECT_EQ(nullptr, ds->GetRelationship("pts_pts_media"));
+    const GDALRelationship* updated = ds->GetRelationship("pts_pts_features");
+    ASSERT_NE(nullptr, updated);
+    EXPECT_EQ("features", updated->GetRelatedTableType());
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  {
+    GDALDatasetUniquePtr ro(
+        GDALDataset::Open(upd_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY));
+    ASSERT_NE(nullptr, ro);
+    EXPECT_EQ(nullptr, ro->GetRelationship("pts_pts_media"));
+    const GDALRelationship* persisted = ro->GetRelationship("pts_pts_features");
+    ASSERT_NE(nullptr, persisted);
+    EXPECT_EQ("features", persisted->GetRelatedTableType());
+    EXPECT_EQ("pts_pts", persisted->GetMappingTableName());
+    EXPECT_THAT(persisted->GetLeftTableFields(), ::testing::ElementsAre("fid"));
+    EXPECT_THAT(persisted->GetRightTableFields(),
+                ::testing::ElementsAre("fid"));
+  }
+}
+
+TEST_F(GDALGeoPackageDatasetTest, CreateRejectsInvalidBandCountsAndTypes) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("create_invalid"));
+  GDALDriver* gpkg_drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, gpkg_drv);
+  struct InvalidCreate {
+    int bands;
+    GDALDataType dt;
+  };
+  constexpr auto kInvalidCreates = std::to_array<InvalidCreate>({
+      {.bands = 5, .dt = GDT_Byte},
+      {.bands = 2, .dt = GDT_Int16},
+      {.bands = 1, .dt = GDT_Float64},
+  });
+  for (size_t i = 0; i < kInvalidCreates.size(); ++i) {
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    const std::string p = dir.Path(absl::StrCat("bad_", i, ".gpkg"));
+    EXPECT_EQ(nullptr, GDALDatasetUniquePtr(gpkg_drv->Create(
+                           p.c_str(), 16, 16, kInvalidCreates[i].bands,
+                           kInvalidCreates[i].dt, nullptr)));
+    EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+    EXPECT_EQ(CPLE_NotSupported, CPLGetLastErrorNo());
+    CPLErrorReset();
+  }
+}
+
+TEST_F(GDALGeoPackageDatasetTest, CreateRejectsExistingFileWithoutAppend) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("create_existing"));
+  // Existing file rejected by GDALGeoPackageDataset::Create() directly when
+  // APPEND_SUBDATASET=YES is omitted (GDALDriver::Create deletes first).
+  const std::string existing = dir.Path("existing.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreateByteRasterGpkg(existing, 16, 9));
+  {
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    {
+      GDALGeoPackageDataset ds;
+      EXPECT_EQ(FALSE,
+                ds.Create(existing.c_str(), 16, 16, 1, GDT_Byte, nullptr));
+      EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+      EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("already exists"));
+    }
+    CPLErrorReset();
+  }
+  GDALDatasetUniquePtr ro(
+      GDALDataset::Open(existing.c_str(), GDAL_OF_RASTER | GDAL_OF_READONLY));
+  ASSERT_NE(nullptr, ro);
+  std::vector<uint8_t> pixels;
+  ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(ro.get(), &pixels));
+  EXPECT_EQ(MakePatternBytes(16, 16, 9), pixels);
+}
+
+TEST_F(GDALGeoPackageDatasetTest, CreateWithForcedTempFile) {
+  ScopedVsiDir dir(TestVsiDir("create_forced_tmp"));
+  GDALDriver* gpkg_drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, gpkg_drv);
+  const std::string tmp_final = dir.Path("forced_tmp.gpkg");
+  const std::string tmp_dir = dir.Subdir("tmp");
+  {
+    CPLConfigOptionSetter tmpdir("CPL_TMPDIR", tmp_dir.c_str(), false);
+    CPLConfigOptionSetter forced("CPL_VSIL_USE_TEMP_FILE_FOR_RANDOM_WRITE",
+                                 "FORCED", false);
+    GDALDatasetUniquePtr ds(
+        gpkg_drv->Create(tmp_final.c_str(), 0, 0, 0, GDT_Unknown, nullptr));
+    ASSERT_NE(nullptr, ds);
+    VSIStatBufL st{};
+    EXPECT_NE(0, VSIStatL(tmp_final.c_str(), &st));
+    EXPECT_THAT(ListVsiDirEntries(tmp_dir), Not(IsEmpty()));
+    OGRLayer* layer = ds->CreateLayer("pts", nullptr, wkbPoint, nullptr);
+    ASSERT_NE(nullptr, layer);
+    OGRFieldDefn field("code", OFTInteger);
+    ASSERT_EQ(OGRERR_NONE, layer->CreateField(&field));
+    OGRFeature feat(layer->GetLayerDefn());
+    feat.SetField("code", 88);
+    OGRPoint pt(10.0, 20.0);
+    feat.SetGeometry(&pt);
+    ASSERT_EQ(OGRERR_NONE, layer->CreateFeature(&feat));
+    ASSERT_EQ(CE_None, ds->Close());
+    ds.reset();
+    EXPECT_EQ(0, VSIStatL(tmp_final.c_str(), &st));
+    EXPECT_THAT(ListVsiDirEntries(tmp_dir), IsEmpty());
+  }
+  GDALDatasetUniquePtr ro(GDALDataset::Open(tmp_final.c_str(), GDAL_OF_VECTOR));
+  ASSERT_NE(nullptr, ro);
+  OGRLayer* layer = ro->GetLayerByName("pts");
+  ASSERT_NE(nullptr, layer);
+  OGRFeatureUniquePtr feat(layer->GetNextFeature());
+  ASSERT_NE(nullptr, feat);
+  EXPECT_EQ(88, feat->GetFieldAsInteger("code"));
+  ASSERT_NO_FATAL_FAILURE(ExpectPointAt(feat.get(), 10.0, 20.0));
+}
+
+TEST_F(GDALGeoPackageDatasetTest, CreateAppendSubdatasetPreservesVersion) {
+  ScopedVsiDir dir(TestVsiDir("create_append_ver"));
+  struct VersionCase {
+    const char* ver;
+    int app_id;
+  };
+  constexpr auto kVersions = std::to_array<VersionCase>({
+      {.ver = "1.0", .app_id = static_cast<int>(GP10_APPLICATION_ID)},
+      {.ver = "1.1", .app_id = static_cast<int>(GP11_APPLICATION_ID)},
+  });
+  for (const VersionCase& vc : kVersions) {
+    const std::string vp = dir.Path(absl::StrCat("v_", vc.ver, ".gpkg"));
+    CPLStringList o1;
+    o1.SetNameValue("VERSION", vc.ver);
+    o1.SetNameValue("RASTER_TABLE", "base");
+    ASSERT_NO_FATAL_FAILURE(CreateByteRasterGpkg(vp, 16, 1, o1));
+    CPLStringList o2;
+    o2.SetNameValue("APPEND_SUBDATASET", "YES");
+    o2.SetNameValue("RASTER_TABLE", "extra");
+    ASSERT_NO_FATAL_FAILURE(CreateByteRasterGpkg(vp, 16, 2, o2));
+    GDALDatasetUniquePtr ro(GDALDataset::Open(vp.c_str(), GDAL_OF_RASTER));
+    ASSERT_NE(nullptr, ro);
+    EXPECT_NE(nullptr, CSLFetchNameValue(ro->GetMetadata("SUBDATASETS"),
+                                         "SUBDATASET_2_NAME"));
+    auto* gds = dynamic_cast<GDALGeoPackageDataset*>(ro.get());
+    ASSERT_NE(nullptr, gds);
+    int app_id = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        QuerySingleInt(gds->GetDB(), "PRAGMA application_id;", &app_id));
+    EXPECT_EQ(vc.app_id, app_id);
+    GDALDataset* base_ds = gds->GetRasterLayerDataset("base");
+    GDALDataset* extra_ds = gds->GetRasterLayerDataset("extra");
+    ASSERT_NE(nullptr, base_ds);
+    ASSERT_NE(nullptr, extra_ds);
+    std::vector<uint8_t> base_px;
+    std::vector<uint8_t> extra_px;
+    ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(base_ds, &base_px));
+    ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(extra_ds, &extra_px));
+    EXPECT_EQ(MakePatternBytes(16, 16, 1), base_px);
+    EXPECT_EQ(MakePatternBytes(16, 16, 2), extra_px);
+  }
+}
+
+TEST_F(GDALGeoPackageDatasetTest, CreateCopyRejectsFiveBands) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("copy_five_bands"));
+  GDALDriver* gpkg_drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  GDALDriver* mem_drv = GetGDALDriverManager()->GetDriverByName("MEM");
+  ASSERT_NE(nullptr, gpkg_drv);
+  ASSERT_NE(nullptr, mem_drv);
+  GDALDatasetUniquePtr src5(mem_drv->Create("", 8, 8, 5, GDT_Byte, nullptr));
+  ASSERT_NE(nullptr, src5);
+  WithQuietHandler quiet;
+  CPLErrorReset();
+  EXPECT_EQ(nullptr, GDALDatasetUniquePtr(gpkg_drv->CreateCopy(
+                         dir.Path("copy5.gpkg").c_str(), src5.get(), FALSE,
+                         nullptr, nullptr, nullptr)));
+  EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+  EXPECT_EQ(CPLE_NotSupported, CPLGetLastErrorNo());
+  CPLErrorReset();
+}
+
+TEST_F(GDALGeoPackageDatasetTest,
+       CreateCopyAppendInfersTableNameFromMemAndVrt) {
+  ScopedVsiDir dir(TestVsiDir("copy_append_infer"));
+  GDALDriver* gpkg_drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  GDALDriver* mem_drv = GetGDALDriverManager()->GetDriverByName("MEM");
+  GDALDriver* tif_drv = GetGDALDriverManager()->GetDriverByName("GTiff");
+  GDALDriver* vrt_drv = GetGDALDriverManager()->GetDriverByName("VRT");
+  ASSERT_NE(nullptr, gpkg_drv);
+  ASSERT_NE(nullptr, mem_drv);
+  ASSERT_NE(nullptr, tif_drv);
+  ASSERT_NE(nullptr, vrt_drv);
+
+  const std::string existing = dir.Path("existing.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreateByteRasterGpkg(existing, 16, 9));
+
+  OGRSpatialReference srs;
+  ASSERT_EQ(OGRERR_NONE, srs.importFromEPSG(4326));
+  srs.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
+  GDALGeoTransform gt{0.0, 0.55, 0.0, 8.8, 0.0, -0.55};
+  GDALDatasetUniquePtr mem_named(mem_drv->Create(
+      dir.Path("mem_band.dat").c_str(), 16, 16, 1, GDT_Byte, nullptr));
+  ASSERT_NE(nullptr, mem_named);
+  ASSERT_EQ(CE_None, mem_named->SetSpatialRef(&srs));
+  ASSERT_EQ(CE_None, mem_named->SetGeoTransform(gt));
+  std::vector<uint8_t> mem_px = MakeSmoothGradientBytes(16, 16);
+  ASSERT_EQ(CE_None,
+            mem_named->GetRasterBand(1)->RasterIO(
+                GF_Write, 0, 0, 16, 16, mem_px.data(), 16, 16, GDT_Byte, 0, 0));
+
+  const std::string tif_path = dir.Path("tif_src.tif");
+  std::vector<uint8_t> tif_px = MakePatternBytes(16, 16, 47);
+  {
+    GDALDatasetUniquePtr tif(
+        tif_drv->Create(tif_path.c_str(), 16, 16, 1, GDT_Byte, nullptr));
+    ASSERT_NE(nullptr, tif);
+    ASSERT_EQ(CE_None, tif->SetSpatialRef(&srs));
+    ASSERT_EQ(CE_None, tif->SetGeoTransform(gt));
+    ASSERT_EQ(CE_None, tif->GetRasterBand(1)->RasterIO(GF_Write, 0, 0, 16, 16,
+                                                       tif_px.data(), 16, 16,
+                                                       GDT_Byte, 0, 0));
+    ASSERT_EQ(CE_None, tif->Close());
+  }
+  GDALDatasetUniquePtr tif_ro(
+      GDALDataset::Open(tif_path.c_str(), GDAL_OF_RASTER));
+  ASSERT_NE(nullptr, tif_ro);
+  GDALDatasetUniquePtr vrt(vrt_drv->CreateCopy(dir.Path("wrap.vrt").c_str(),
+                                               tif_ro.get(), FALSE, nullptr,
+                                               nullptr, nullptr));
+  ASSERT_NE(nullptr, vrt);
+
+  CPLStringList append_opts;
+  append_opts.SetNameValue("APPEND_SUBDATASET", "YES");
+  {
+    GDALDatasetUniquePtr c1(
+        gpkg_drv->CreateCopy(existing.c_str(), mem_named.get(), FALSE,
+                             append_opts.List(), nullptr, nullptr));
+    ASSERT_NE(nullptr, c1);
+    ASSERT_EQ(CE_None, c1->Close());
+    c1.reset();
+    GDALDatasetUniquePtr c2(gpkg_drv->CreateCopy(existing.c_str(), vrt.get(),
+                                                 FALSE, append_opts.List(),
+                                                 nullptr, nullptr));
+    ASSERT_NE(nullptr, c2);
+    ASSERT_EQ(CE_None, c2->Close());
+  }
+  GDALDatasetUniquePtr ro(GDALDataset::Open(existing.c_str(), GDAL_OF_RASTER));
+  ASSERT_NE(nullptr, ro);
+  auto* gds = dynamic_cast<GDALGeoPackageDataset*>(ro.get());
+  ASSERT_NE(nullptr, gds);
+  GDALDataset* mem_ds = gds->GetRasterLayerDataset("mem_band");
+  GDALDataset* tif_ds = gds->GetRasterLayerDataset("tif_src");
+  ASSERT_NE(nullptr, mem_ds);
+  ASSERT_NE(nullptr, tif_ds);
+  EXPECT_EQ(16, mem_ds->GetRasterXSize());
+  EXPECT_EQ(16, mem_ds->GetRasterYSize());
+  EXPECT_EQ(16, tif_ds->GetRasterXSize());
+  EXPECT_EQ(16, tif_ds->GetRasterYSize());
+  std::vector<uint8_t> out_mem_px;
+  std::vector<uint8_t> out_tif_px;
+  ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(mem_ds, &out_mem_px));
+  ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(tif_ds, &out_tif_px));
+  EXPECT_EQ(mem_px, out_mem_px);
+  EXPECT_EQ(tif_px, out_tif_px);
+}
+
+TEST_F(GDALGeoPackageDatasetTest,
+       CreateCopyAutoZoomLevelAndUnfindableResolution) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("copy_auto_zoom"));
+  GDALDriver* gpkg_drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  GDALDriver* mem_drv = GetGDALDriverManager()->GetDriverByName("MEM");
+  ASSERT_NE(nullptr, gpkg_drv);
+  ASSERT_NE(nullptr, mem_drv);
+
+  OGRSpatialReference srs;
+  ASSERT_EQ(OGRERR_NONE, srs.importFromEPSG(4326));
+  srs.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
+  GDALGeoTransform gt{0.0, 0.55, 0.0, 8.8, 0.0, -0.55};
+  GDALDatasetUniquePtr mem_src(
+      mem_drv->Create("", 16, 16, 1, GDT_Byte, nullptr));
+  ASSERT_NE(nullptr, mem_src);
+  ASSERT_EQ(CE_None, mem_src->SetSpatialRef(&srs));
+  ASSERT_EQ(CE_None, mem_src->SetGeoTransform(gt));
+  std::vector<uint8_t> mem_px = MakeSmoothGradientBytes(16, 16);
+  ASSERT_EQ(CE_None,
+            mem_src->GetRasterBand(1)->RasterIO(
+                GF_Write, 0, 0, 16, 16, mem_px.data(), 16, 16, GDT_Byte, 0, 0));
+
+  // GoogleCRS84Quad zoom 0 is 360/256=1.40625 deg/px, zoom 1 is 0.703125, and
+  // zoom 2 is 0.3515625. 0.55 is closer to zoom 1 in ratio
+  // (0.703125/0.55 < 0.55/0.3515625), so AUTO selects zoom 1 (13x13 for
+  // 8.8 deg). ZOOM_LEVEL metadata is populated in InitRaster on reopen.
+  {
+    CPLStringList auto_opts;
+    auto_opts.SetNameValue("TILING_SCHEME", "GoogleCRS84Quad");
+    auto_opts.SetNameValue("ZOOM_LEVEL_STRATEGY", "AUTO");
+    const std::string auto_path = dir.Path("auto_zoom.gpkg");
+    GDALDatasetUniquePtr ds(
+        gpkg_drv->CreateCopy(auto_path.c_str(), mem_src.get(), FALSE,
+                             auto_opts.List(), nullptr, nullptr));
+    ASSERT_NE(nullptr, ds);
+    ASSERT_EQ(CE_None, ds->Close());
+    ds.reset();
+
+    GDALDatasetUniquePtr ro(
+        GDALDataset::Open(auto_path.c_str(), GDAL_OF_RASTER));
+    ASSERT_NE(nullptr, ro);
+    EXPECT_STREQ("1", ro->GetMetadataItem("ZOOM_LEVEL"));
+    EXPECT_EQ(13, ro->GetRasterXSize());
+    EXPECT_EQ(13, ro->GetRasterYSize());
+    GDALGeoTransform out_gt{};
+    ASSERT_EQ(CE_None, ro->GetGeoTransform(out_gt));
+    EXPECT_DOUBLE_EQ(0.0, out_gt[0]);
+    EXPECT_DOUBLE_EQ(0.703125, out_gt[1]);
+    EXPECT_DOUBLE_EQ(0.0, out_gt[2]);
+    EXPECT_DOUBLE_EQ(8.8, out_gt[3]);
+    EXPECT_DOUBLE_EQ(0.0, out_gt[4]);
+    EXPECT_DOUBLE_EQ(-0.703125, out_gt[5]);
+    std::vector<uint8_t> out_px;
+    ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(ro.get(), &out_px));
+    ASSERT_EQ(13u * 13u, out_px.size());
+    EXPECT_LT(out_px.front(), out_px[12]);
+    EXPECT_LT(out_px.front(), out_px[12 * 13]);
+    EXPECT_LT(out_px[12], out_px[12 * 13]);
+    EXPECT_LT(out_px[12], out_px.back());
+    EXPECT_LT(out_px[12 * 13], out_px.back());
+    EXPECT_LE(out_px.front(), 45);
+    EXPECT_GE(out_px.back(), 195);
+  }
+  {
+    GDALGeoTransform tiny_gt{0.0, 1e-12, 0.0, 1e-10, 0.0, -1e-12};
+    ASSERT_EQ(CE_None, mem_src->SetGeoTransform(tiny_gt));
+    CPLStringList opts;
+    opts.SetNameValue("TILING_SCHEME", "GoogleCRS84Quad");
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    EXPECT_EQ(nullptr, GDALDatasetUniquePtr(gpkg_drv->CreateCopy(
+                           dir.Path("tiny.gpkg").c_str(), mem_src.get(), FALSE,
+                           opts.List(), nullptr, nullptr)));
+    EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+    EXPECT_THAT(CPLGetLastErrorMsg(),
+                HasSubstr("Could not find an appropriate zoom level"));
+    CPLErrorReset();
+  }
+}
+
+TEST_F(GDALGeoPackageDatasetTest,
+       GetSrsIdSpecialNamesAutoIdentifyAndWkt2Upgrade) {
+  ScopedVsiDir dir(TestVsiDir("srs_checks"));
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, drv);
+
+  const std::string path = dir.Path("srs.gpkg");
+  GDALDatasetUniquePtr ds(
+      drv->Create(path.c_str(), 0, 0, 0, GDT_Unknown, nullptr));
+  ASSERT_NE(nullptr, ds);
+  auto* gds = dynamic_cast<GDALGeoPackageDataset*>(ds.get());
+  ASSERT_NE(nullptr, gds);
+
+  // 1. Named undefined SRS entries map to 0 and -1.
+  OGRSpatialReference undef_geo;
+  ASSERT_EQ(OGRERR_NONE, undef_geo.SetFromUserInput(
+                             "GEOGCS[\"Undefined geographic SRS\","
+                             "DATUM[\"unknown\",SPHEROID[\"unretrievable\","
+                             "6378137,298.257223563]],PRIMEM[\"Greenwich\",0],"
+                             "UNIT[\"degree\",0.0174532925199433]]"));
+  EXPECT_EQ(0, gds->GetSrsId(&undef_geo));
+
+  OGRSpatialReference undef_cart;
+  ASSERT_EQ(OGRERR_NONE, undef_cart.SetLocalCS("Undefined Cartesian SRS"));
+  EXPECT_EQ(-1, gds->GetSrsId(&undef_cart));
+
+  // 2. SRS without authority resolved via AutoIdentifyEPSG().
+  OGRSpatialReference wgs84_no_auth;
+  ASSERT_EQ(OGRERR_NONE, wgs84_no_auth.SetWellKnownGeogCS("WGS84"));
+  OGR_SRSNode* geogcs = wgs84_no_auth.GetAttrNode("GEOGCS");
+  ASSERT_NE(nullptr, geogcs);
+  const int auth_idx = geogcs->FindChild("AUTHORITY");
+  ASSERT_NE(-1, auth_idx);
+  geogcs->DestroyChild(auth_idx);
+  EXPECT_EQ(nullptr, wgs84_no_auth.GetAuthorityName(nullptr));
+  EXPECT_EQ(4326, gds->GetSrsId(&wgs84_no_auth));
+
+  // 3. Geographic 3D SRS (EPSG:4979) triggers WKT2 upgrade when absent.
+  OGRSpatialReference srs_3d;
+  ASSERT_EQ(OGRERR_NONE, srs_3d.importFromEPSG(4979));
+  EXPECT_EQ(4979, gds->GetSrsId(&srs_3d));
+  int wkt_ext = 0;
+  ASSERT_NO_FATAL_FAILURE(QuerySingleInt(
+      gds->GetDB(),
+      "SELECT COUNT(*) FROM gpkg_extensions "
+      "WHERE table_name = 'gpkg_spatial_ref_sys' "
+      "AND column_name = 'definition_12_063' "
+      "AND extension_name IN ('gpkg_crs_wkt', 'gpkg_crs_wkt_1_1');",
+      &wkt_ext));
+  EXPECT_EQ(1, wkt_ext);
+}
+
+TEST_F(GDALGeoPackageDatasetTest,
+       GeometryTypeStringEmptyIdentifierAndMissingGeomColumns) {
+  ScopedVsiDir dir(TestVsiDir("geom_type_ident"));
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, drv);
+
+  const std::string vec_path = dir.Path("vec.gpkg");
+  {
+    GDALDatasetUniquePtr ds(
+        drv->Create(vec_path.c_str(), 0, 0, 0, GDT_Unknown, nullptr));
+    ASSERT_NE(nullptr, ds);
+    auto* gds = dynamic_cast<GDALGeoPackageDataset*>(ds.get());
+    ASSERT_NE(nullptr, gds);
+    EXPECT_STREQ("GEOMETRYCOLLECTION",
+                 gds->GetGeometryTypeString(wkbGeometryCollection));
+    {
+      CPLConfigOptionSetter opt("OGR_GPKG_GEOMCOLLECTION", "YES", false);
+      EXPECT_STREQ("GEOMCOLLECTION",
+                   gds->GetGeometryTypeString(wkbGeometryCollection));
+    }
+    CPLStringList lyr_opts;
+    lyr_opts.SetNameValue("IDENTIFIER", "");
+    OGRLayer* l1 = ds->CreateLayer("l1", nullptr, wkbPoint, lyr_opts.List());
+    ASSERT_NE(nullptr, l1);
+    EXPECT_EQ(nullptr, l1->GetMetadataItem("IDENTIFIER"));
+    ASSERT_EQ(OGRERR_NONE, l1->SyncToDisk());
+    std::string ident;
+    ASSERT_NO_FATAL_FAILURE(QuerySingleText(
+        gds->GetDB(),
+        "SELECT identifier FROM gpkg_contents WHERE table_name = 'l1';",
+        &ident));
+    EXPECT_EQ("l1", ident);
+    OGRLayer* l1_dup =
+        ds->CreateLayer("l1_dup_empty", nullptr, wkbPoint, lyr_opts.List());
+    ASSERT_NE(nullptr, l1_dup);
+    EXPECT_EQ(nullptr, l1_dup->GetMetadataItem("IDENTIFIER"));
+    ASSERT_EQ(OGRERR_NONE, l1_dup->SyncToDisk());
+    ASSERT_NO_FATAL_FAILURE(
+        QuerySingleText(gds->GetDB(),
+                        "SELECT identifier FROM gpkg_contents "
+                        "WHERE table_name = 'l1_dup_empty';",
+                        &ident));
+    EXPECT_EQ("l1_dup_empty", ident);
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  {
+    GDALDatasetUniquePtr ds(
+        GDALDataset::Open(vec_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+    ASSERT_NE(nullptr, ds);
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    std::string ident;
+    ASSERT_NO_FATAL_FAILURE(
+        QuerySingleText(db,
+                        "SELECT identifier FROM gpkg_contents "
+                        "WHERE table_name = 'l1_dup_empty';",
+                        &ident));
+    EXPECT_EQ("l1_dup_empty", ident);
+    ASSERT_NO_FATAL_FAILURE(ExecSql(
+        db,
+        "PRAGMA foreign_keys = OFF; "
+        "DELETE FROM gpkg_contents; DROP TABLE gpkg_geometry_columns;"));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  GDALDatasetUniquePtr ds(
+      GDALDataset::Open(vec_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+  ASSERT_NE(nullptr, ds);
+  ASSERT_NE(nullptr, ds->CreateLayer("l2", nullptr, wkbPoint, nullptr));
+  sqlite3* db = nullptr;
+  ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+  int has_geom_cols = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      QuerySingleInt(db,
+                     "SELECT COUNT(*) FROM sqlite_master "
+                     "WHERE name = 'gpkg_geometry_columns';",
+                     &has_geom_cols));
+  EXPECT_EQ(1, has_geom_cols);
+  ASSERT_EQ(CE_None, ds->Close());
+}
+
+TEST_F(GDALGeoPackageDatasetTest, RasterICanIWriteBlockAndFullTileWrite) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("raster_icaniwriteblock"));
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, drv);
+
+  const std::string ras_path = dir.Path("ras.gpkg");
+  {
+    CPLStringList opts;
+    opts.SetNameValue("RASTER_TABLE", "r1");
+    GDALDatasetUniquePtr ds(
+        drv->Create(ras_path.c_str(), 256, 256, 1, GDT_Byte, opts.List()));
+    ASSERT_NE(nullptr, ds);
+    auto* pseudo = dynamic_cast<GDALGPKGMBTilesLikePseudoDataset*>(ds.get());
+    ASSERT_NE(nullptr, pseudo);
+    {
+      // m_pabyCachedTiles is not allocated yet, so ICanIWriteBlock() returns
+      // false without emitting an error.
+      CPLErrorReset();
+      EXPECT_FALSE(pseudo->ICanIWriteBlock());
+      EXPECT_EQ(CE_None, CPLGetLastErrorType());
+      EXPECT_EQ(CPLE_None, CPLGetLastErrorNo());
+    }
+    OGRSpatialReference srs;
+    ASSERT_EQ(OGRERR_NONE, srs.importFromEPSG(4326));
+    ASSERT_EQ(CE_None, ds->SetSpatialRef(&srs));
+    GDALGeoTransform gt{0.0, 1.0, 0.0, 256.0, 0.0, -1.0};
+    ASSERT_EQ(CE_None, ds->SetGeoTransform(gt));
+    EXPECT_TRUE(pseudo->ICanIWriteBlock());
+
+    std::vector<uint8_t> tile = MakePatternBytes(256, 256, 77);
+    std::array<int, 1> band_map = {1};
+    ASSERT_EQ(CE_None,
+              ds->RasterIO(GF_Write, 0, 0, 256, 256, tile.data(), 256, 256,
+                           GDT_Byte, 1, band_map.data(), 0, 0, 0));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  GDALDatasetUniquePtr ro(
+      GDALDataset::Open(ras_path.c_str(), GDAL_OF_RASTER | GDAL_OF_READONLY));
+  ASSERT_NE(nullptr, ro);
+  auto* pseudo = dynamic_cast<GDALGPKGMBTilesLikePseudoDataset*>(ro.get());
+  ASSERT_NE(nullptr, pseudo);
+  {
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    EXPECT_FALSE(pseudo->ICanIWriteBlock());
+    EXPECT_EQ(CE_Failure, CPLGetLastErrorType());
+    EXPECT_EQ(CPLE_NotSupported, CPLGetLastErrorNo());
+    CPLErrorReset();
+  }
+  std::vector<uint8_t> pixels;
+  ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(ro.get(), &pixels));
+  EXPECT_EQ(MakePatternBytes(256, 256, 77), pixels);
+}
+
+TEST_F(GDALGeoPackageDatasetTest, RasterMetadataDomainPersistence) {
+  ScopedVsiDir dir(TestVsiDir("raster_metadata"));
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, drv);
+
+  const std::string md_path = dir.Path("md.gpkg");
+  {
+    CPLStringList opts;
+    opts.SetNameValue("METADATA_TABLES", "YES");
+    opts.SetNameValue("RASTER_TABLE", "r");
+    GDALDatasetUniquePtr ds(
+        drv->Create(md_path.c_str(), 16, 16, 1, GDT_Byte, opts.List()));
+    ASSERT_NE(nullptr, ds);
+    GDALGeoTransform gt{0.0, 1.0, 0.0, 16.0, 0.0, -1.0};
+    ASSERT_EQ(CE_None, ds->SetGeoTransform(gt));
+    ASSERT_EQ(CE_None, ds->SetMetadataItem("PKG_K", "PKG_V", "GEOPACKAGE"));
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+    ASSERT_NO_FATAL_FAILURE(ExecSql(
+        db,
+        "INSERT INTO gpkg_metadata (id, md_scope, md_standard_uri, mime_type, "
+        "metadata) VALUES "
+        "(10, 'dataset', 'urn:example', 'text/plain', 'pkg_payload'), "
+        "(11, 'tile', 'urn:example', 'text/plain', 'tbl_payload');"
+        "INSERT INTO gpkg_metadata_reference (reference_scope, table_name, "
+        "timestamp, md_file_id) VALUES "
+        "('geopackage', NULL, '2026-01-01T00:00:00.000Z', 10), "
+        "('table', 'r', '2026-01-01T00:00:00.000Z', 11);"));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+  GDALDatasetUniquePtr ro(GDALDataset::Open(md_path.c_str(), GDAL_OF_RASTER));
+  ASSERT_NE(nullptr, ro);
+  EXPECT_STREQ("PKG_V", ro->GetMetadataItem("PKG_K", "GEOPACKAGE"));
+  EXPECT_STREQ("pkg_payload",
+               ro->GetMetadataItem("GPKG_METADATA_ITEM_1", "GEOPACKAGE"));
+  EXPECT_STREQ("tbl_payload", ro->GetMetadataItem("GPKG_METADATA_ITEM_1"));
+}
+
+TEST_F(GDALGeoPackageDatasetTest, FlushMetadataTileFormatRoundTrip) {
+  ScopedVsiDir dir(TestVsiDir("flush_metadata_tf"));
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  GDALDriver* mem_drv = GetGDALDriverManager()->GetDriverByName("MEM");
+  ASSERT_NE(nullptr, drv);
+  ASSERT_NE(nullptr, mem_drv);
+
+  GDALDatasetUniquePtr src1(mem_drv->Create("", 16, 16, 1, GDT_Byte, nullptr));
+  ASSERT_NE(nullptr, src1);
+  GDALGeoTransform gt{0.0, 1.0, 0.0, 16.0, 0.0, -1.0};
+  ASSERT_EQ(CE_None, src1->SetGeoTransform(gt));
+  std::vector<uint8_t> src_px = MakeSmoothGradientBytes(16, 16);
+  ASSERT_EQ(CE_None,
+            src1->GetRasterBand(1)->RasterIO(
+                GF_Write, 0, 0, 16, 16, src_px.data(), 16, 16, GDT_Byte, 0, 0));
+  enum class TileHeader { kJpeg, kWebp, kPng };
+  struct TileFmtCase {
+    const char* option;
+    const char* expected_meta;
+    TileHeader expected_header;
+    int max_diff;
+  };
+  // Upstream quirk: PNG_JPEG serializes as "JPEG_PNG" in
+  // GDALGeoPackageDataset::FlushMetadata() and writes PNG on partial tiles
+  // (16x16 < 256x256) in GDALGPKGMBTilesLikePseudoDataset::WriteTile().
+  constexpr auto kTileFmts = std::to_array<TileFmtCase>({
+      {.option = "JPEG",
+       .expected_meta = "JPEG",
+       .expected_header = TileHeader::kJpeg,
+       .max_diff = kMaxLossyTilePixelDiff},
+      {.option = "WEBP",
+       .expected_meta = "WEBP",
+       .expected_header = TileHeader::kWebp,
+       .max_diff = kMaxLossyTilePixelDiff},
+      {.option = "PNG_JPEG",
+       .expected_meta = "JPEG_PNG",
+       .expected_header = TileHeader::kPng,
+       .max_diff = 0},
+  });
+  for (const TileFmtCase& tc : kTileFmts) {
+    const std::string tp = dir.Path(absl::StrCat("tf_", tc.option, ".gpkg"));
+    CPLStringList opts;
+    opts.SetNameValue("TILE_FORMAT", tc.option);
+    GDALDatasetUniquePtr ds(drv->CreateCopy(tp.c_str(), src1.get(), FALSE,
+                                            opts.List(), nullptr, nullptr));
+    ASSERT_NE(nullptr, ds) << tc.option;
+    ASSERT_EQ(CE_None, ds->Close());
+    ds.reset();
+
+    GDALDatasetUniquePtr ro(GDALDataset::Open(tp.c_str(), GDAL_OF_RASTER));
+    ASSERT_NE(nullptr, ro) << tc.option;
+    EXPECT_STREQ(tc.expected_meta,
+                 ro->GetMetadataItem("TILE_FORMAT", "IMAGE_STRUCTURE"));
+    EXPECT_EQ(16, ro->GetRasterXSize());
+    EXPECT_EQ(16, ro->GetRasterYSize());
+    sqlite3* db = nullptr;
+    ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ro.get(), &db));
+    std::vector<uint8_t> blob;
+    ASSERT_NO_FATAL_FAILURE(QuerySingleBlob(
+        db,
+        absl::StrCat("SELECT tile_data FROM tf_", tc.option, " LIMIT 1;")
+            .c_str(),
+        &blob));
+    switch (tc.expected_header) {
+      case TileHeader::kWebp:
+        ASSERT_NO_FATAL_FAILURE(ExpectWebpHeader(blob, tc.option));
+        break;
+      case TileHeader::kPng:
+        ASSERT_GE(blob.size(), 4u) << tc.option;
+        EXPECT_EQ(0x89, blob[0]) << tc.option;
+        EXPECT_EQ(0x50, blob[1]) << tc.option;
+        EXPECT_EQ(0x4E, blob[2]) << tc.option;
+        EXPECT_EQ(0x47, blob[3]) << tc.option;
+        break;
+      case TileHeader::kJpeg:
+        ASSERT_GE(blob.size(), 3u) << tc.option;
+        EXPECT_EQ(0xFF, blob[0]) << tc.option;
+        EXPECT_EQ(0xD8, blob[1]) << tc.option;
+        EXPECT_EQ(0xFF, blob[2]) << tc.option;
+        break;
+    }
+    std::vector<uint8_t> out_px;
+    ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(ro.get(), &out_px));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMaxPixelDiff(src_px, out_px, tc.max_diff, tc.option));
+  }
+}
+
+TEST_F(GDALGeoPackageDatasetTest, SqlFunctionGetMimeType) {
+  ScopedVsiDir dir(TestVsiDir("sql_get_mime_type"));
+  // GPKG_DEBUG=TRUE is required to register GDAL_GetMimeType in
+  // GDALGeoPackageDataset::InstallSQLFunctions().
+  CPLConfigOptionSetter dbg("GPKG_DEBUG", "TRUE", false);
+  const std::string mime_path = dir.Path("mime.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(mime_path, "pts", 1));
+  GDALDatasetUniquePtr ds(
+      GDALDataset::Open(mime_path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+  ASSERT_NE(nullptr, ds);
+  sqlite3* db = nullptr;
+  ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+  GDALDriver* mem_drv = GetGDALDriverManager()->GetDriverByName("MEM");
+  ASSERT_NE(nullptr, mem_drv);
+  GDALDatasetUniquePtr src(mem_drv->Create("", 4, 4, 3, GDT_Byte, nullptr));
+  ASSERT_NE(nullptr, src);
+  struct MimeCase {
+    const char* driver;
+    const char* ext;
+    const char* expected;
+  };
+  constexpr auto kMimes = std::to_array<MimeCase>({
+      {.driver = "JPEG", .ext = "jpg", .expected = "image/jpeg"},
+      {.driver = "WEBP", .ext = "webp", .expected = "image/x-webp"},
+      {.driver = "GTiff", .ext = "tif", .expected = "image/tiff"},
+      {.driver = "VRT", .ext = "vrt", .expected = "gdal/VRT"},
+  });
+  for (const MimeCase& mc : kMimes) {
+    GDALDriver* d = GetGDALDriverManager()->GetDriverByName(mc.driver);
+    ASSERT_NE(nullptr, d);
+    const std::string bp = dir.Path(absl::StrCat("blob.", mc.ext));
+    GDALDatasetUniquePtr out(
+        d->CreateCopy(bp.c_str(), src.get(), FALSE, nullptr, nullptr, nullptr));
+    ASSERT_NE(nullptr, out) << mc.driver;
+    ASSERT_EQ(CE_None, out->Close());
+    out.reset();
+    vsi_l_offset sz = 0;
+    GByte* buf = VSIGetMemFileBuffer(bp.c_str(), &sz, FALSE);
+    ASSERT_NE(nullptr, buf);
+    sqlite3_stmt* raw_stmt = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(db, "SELECT GDAL_GetMimeType(?1);",
+                                            -1, &raw_stmt, nullptr));
+    SqliteStmtPtr stmt(raw_stmt);
+    ASSERT_LE(sz, static_cast<vsi_l_offset>(std::numeric_limits<int>::max()));
+    ASSERT_EQ(SQLITE_OK,
+              sqlite3_bind_blob(stmt.get(), 1, buf, static_cast<int>(sz),
+                                SQLITE_STATIC));
+    ASSERT_EQ(SQLITE_ROW, sqlite3_step(stmt.get()));
+    const unsigned char* mime = sqlite3_column_text(stmt.get(), 0);
+    ASSERT_NE(nullptr, mime) << mc.driver;
+    EXPECT_STREQ(mc.expected, reinterpret_cast<const char*>(mime));
+  }
+}
+
+TEST_F(GDALGeoPackageDatasetTest, ExecuteSqlEdgeCasesAndWhitespace) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("execute_sql_edges"));
+  const std::string path = dir.Path("sql.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreatePointGpkg(path, "pts", 1));
+  GDALDatasetUniquePtr ds(
+      GDALDataset::Open(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE));
+  ASSERT_NE(nullptr, ds);
+  sqlite3* db = nullptr;
+  ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ds.get(), &db));
+
+  {
+    OGRLayer* empty =
+        ds->ExecuteSQL("SELECT * FROM pts WHERE 1 = 0", nullptr, nullptr);
+    absl::Cleanup release = [&ds, empty] { ds->ReleaseResultSet(empty); };
+    ASSERT_NE(nullptr, empty);
+    EXPECT_EQ(nullptr, OGRFeatureUniquePtr(empty->GetNextFeature()));
+  }
+  {
+    OGRPolygon box;
+    OGRLinearRing ring;
+    ring.addPoint(0, 0);
+    ring.addPoint(0, 5);
+    ring.addPoint(5, 5);
+    ring.addPoint(5, 0);
+    ring.addPoint(0, 0);
+    box.addRing(&ring);
+    OGRLayer* filtered = ds->ExecuteSQL("SELECT * FROM pts", &box, nullptr);
+    absl::Cleanup release = [&ds, filtered] { ds->ReleaseResultSet(filtered); };
+    ASSERT_NE(nullptr, filtered);
+    EXPECT_EQ(nullptr, OGRFeatureUniquePtr(filtered->GetNextFeature()));
+  }
+  {
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    OGRLayer* res = ds->ExecuteSQL(
+        "SELECT AsGPB(ST_Transform(geom, 4326)) FROM pts", nullptr, nullptr);
+    absl::Cleanup release = [&ds, res] { ds->ReleaseResultSet(res); };
+    ASSERT_NE(nullptr, res);
+    EXPECT_EQ(CE_Warning, CPLGetLastErrorType());
+    EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("AsGPB"));
+    OGRFeatureUniquePtr feat(res->GetNextFeature());
+    ASSERT_NO_FATAL_FAILURE(ExpectPointAt(feat.get(), 10.0, 20.0));
+    CPLErrorReset();
+  }
+  {
+    OGRLayer* info = ds->ExecuteSQL("PRAGMA table_info(pts)", nullptr, nullptr);
+    absl::Cleanup release = [&ds, info] { ds->ReleaseResultSet(info); };
+    ASSERT_NE(nullptr, info);
+    EXPECT_GE(info->GetLayerDefn()->GetFieldCount(), 2);
+  }
+  ASSERT_NE(nullptr, ds->CreateLayer("extra1", nullptr, wkbPoint, nullptr));
+  ASSERT_NE(nullptr, ds->CreateLayer("extra2", nullptr, wkbPoint, nullptr));
+  ASSERT_NO_FATAL_FAILURE(
+      ExecSql(db,
+              "UPDATE gpkg_contents SET min_x = NULL, min_y = NULL, "
+              "max_x = NULL, max_y = NULL WHERE table_name = 'pts';"));
+  CPLErrorReset();
+  OGRLayer* recompute_res =
+      ds->ExecuteSQL("RECOMPUTE EXTENT ON   pts", nullptr, nullptr);
+  ds->ReleaseResultSet(recompute_res);
+  EXPECT_EQ(nullptr, recompute_res);
+  EXPECT_EQ(CE_None, CPLGetLastErrorType());
+  int extent_ok = 0;
+  ASSERT_NO_FATAL_FAILURE(QuerySingleInt(
+      db,
+      "SELECT COUNT(*) FROM gpkg_contents WHERE table_name = 'pts' "
+      "AND min_x = 10.0 AND min_y = 20.0 AND max_x = 10.0 AND max_y = 20.0;",
+      &extent_ok));
+  EXPECT_EQ(1, extent_ok);
+  CPLErrorReset();
+  OGRLayer* del_res = ds->ExecuteSQL("DELLAYER:  extra1", nullptr, nullptr);
+  ds->ReleaseResultSet(del_res);
+  EXPECT_EQ(nullptr, del_res);
+  EXPECT_EQ(CE_None, CPLGetLastErrorType());
+  CPLErrorReset();
+  OGRLayer* drop_res = ds->ExecuteSQL("DROP TABLE   extra2", nullptr, nullptr);
+  ds->ReleaseResultSet(drop_res);
+  EXPECT_EQ(nullptr, drop_res);
+  EXPECT_EQ(CE_None, CPLGetLastErrorType());
+  EXPECT_EQ(nullptr, ds->GetLayerByName("extra1"));
+  EXPECT_EQ(nullptr, ds->GetLayerByName("extra2"));
+}
+
+TEST_F(GDALGeoPackageDatasetTest, OpenRasterInvalidBoundsAndTileFormatOptions) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("open_raster_options"));
+  const std::string byte_path = dir.Path("byte.gpkg");
+  ASSERT_NO_FATAL_FAILURE(CreateByteRasterGpkg(byte_path, 32, 64));
+  {
+    CPLStringList opts;
+    opts.SetNameValue("MINX", "20");
+    opts.SetNameValue("MAXX", "10");
+    opts.SetNameValue("BAND_COUNT", "1");
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    GDALDatasetUniquePtr ro(GDALDataset::Open(byte_path.c_str(), GDAL_OF_RASTER,
+                                              nullptr, opts.List(), nullptr));
+    ASSERT_NE(nullptr, ro);
+    EXPECT_EQ(CE_Warning, CPLGetLastErrorType());
+    EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("Illegal min_x"));
+    EXPECT_EQ(1, ro->GetRasterCount());
+    // Illegal MINX > MAXX falls back to the 256x256 gpkg_tile_matrix_set tile.
+    EXPECT_EQ(256, ro->GetRasterXSize());
+    EXPECT_EQ(256, ro->GetRasterYSize());
+    CPLErrorReset();
+  }
+  {
+    CPLStringList opts;
+    opts.SetNameValue("BAND_COUNT", "1");
+    opts.SetNameValue("TILE_FORMAT", "PNG");
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    GDALDatasetUniquePtr ro(GDALDataset::Open(byte_path.c_str(), GDAL_OF_RASTER,
+                                              nullptr, opts.List(), nullptr));
+    ASSERT_NE(nullptr, ro);
+    EXPECT_EQ(CE_Warning, CPLGetLastErrorType());
+    EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("ignored in read-only mode"));
+    EXPECT_EQ(1, ro->GetRasterCount());
+    CPLErrorReset();
+  }
+  const std::vector<uint8_t> expected_webp_px = MakeSmoothGradientBytes(32, 32);
+  {
+    CPLStringList opts;
+    opts.SetNameValue("TILE_FORMAT", "WEBP");
+    GDALDatasetUniquePtr rw(GDALDataset::Open(byte_path.c_str(),
+                                              GDAL_OF_RASTER | GDAL_OF_UPDATE,
+                                              nullptr, opts.List(), nullptr));
+    ASSERT_NE(nullptr, rw);
+    std::vector<uint8_t> new_px = expected_webp_px;
+    ASSERT_EQ(CE_None, rw->GetRasterBand(1)->RasterIO(GF_Write, 0, 0, 32, 32,
+                                                      new_px.data(), 32, 32,
+                                                      GDT_Byte, 0, 0));
+    ASSERT_EQ(CE_None, rw->Close());
+  }
+  GDALDatasetUniquePtr ro(
+      GDALDataset::Open(byte_path.c_str(), GDAL_OF_RASTER | GDAL_OF_READONLY));
+  ASSERT_NE(nullptr, ro);
+  sqlite3* db = nullptr;
+  ASSERT_NO_FATAL_FAILURE(GetGpkgDb(ro.get(), &db));
+  int webp_ext = 0;
+  ASSERT_NO_FATAL_FAILURE(QuerySingleInt(db,
+                                         "SELECT COUNT(*) FROM gpkg_extensions "
+                                         "WHERE extension_name = 'gpkg_webp';",
+                                         &webp_ext));
+  EXPECT_EQ(1, webp_ext);
+  std::vector<uint8_t> blob;
+  ASSERT_NO_FATAL_FAILURE(
+      QuerySingleBlob(db, "SELECT tile_data FROM byte LIMIT 1;", &blob));
+  ASSERT_NO_FATAL_FAILURE(ExpectWebpHeader(blob, "byte WEBP"));
+  std::vector<uint8_t> out_px;
+  ASSERT_NO_FATAL_FAILURE(ReadFullByteRaster(ro.get(), &out_px));
+  ASSERT_NO_FATAL_FAILURE(ExpectMaxPixelDiff(
+      expected_webp_px, out_px, kMaxLossyTilePixelDiff, "byte WEBP"));
+}
+
+TEST_F(GDALGeoPackageDatasetTest, OpenRasterUInt16GriddedCoverageMetadata) {
+  absl::Cleanup reset_err = [] { CPLErrorReset(); };
+  ScopedVsiDir dir(TestVsiDir("open_raster_u16"));
+  GDALDriver* drv = GetGDALDriverManager()->GetDriverByName("GPKG");
+  ASSERT_NE(nullptr, drv);
+
+  const std::string u16_path = dir.Path("u16.gpkg");
+  CPLStringList opts;
+  opts.SetNameValue("UOM", "metre");
+  opts.SetNameValue("GRID_CELL_ENCODING", "grid-value-is-custom");
+  std::vector<uint16_t> u16_px(16 * 16);
+  for (int y = 0; y < 16; ++y) {
+    for (int x = 0; x < 16; ++x) {
+      u16_px[static_cast<size_t>(y) * 16 + x] =
+          static_cast<uint16_t>((x * 257 + y * 513 + 1000) & 0xFFFF);
+    }
+  }
+  {
+    GDALDatasetUniquePtr ds(
+        drv->Create(u16_path.c_str(), 16, 16, 1, GDT_UInt16, opts.List()));
+    ASSERT_NE(nullptr, ds);
+    GDALGeoTransform gt{0.0, 1.0, 0.0, 16.0, 0.0, -1.0};
+    ASSERT_EQ(CE_None, ds->SetGeoTransform(gt));
+    ASSERT_EQ(CE_None, ds->GetRasterBand(1)->RasterIO(GF_Write, 0, 0, 16, 16,
+                                                      u16_px.data(), 16, 16,
+                                                      GDT_UInt16, 0, 0));
+    ASSERT_EQ(CE_None, ds->Close());
+  }
+
+  CPLStringList open_opts;
+  open_opts.SetNameValue("TILE_FORMAT", "PNG");
+  GDALDatasetUniquePtr rw;
+  {
+    WithQuietHandler quiet;
+    CPLErrorReset();
+    rw.reset(GDALDataset::Open(u16_path.c_str(),
+                               GDAL_OF_RASTER | GDAL_OF_UPDATE, nullptr,
+                               open_opts.List(), nullptr));
+    EXPECT_EQ(CE_Warning, CPLGetLastErrorType());
+    EXPECT_THAT(CPLGetLastErrorMsg(), HasSubstr("gridded coverages"));
+    CPLErrorReset();
+  }
+  ASSERT_NE(nullptr, rw);
+  EXPECT_EQ(GDT_UInt16, rw->GetRasterBand(1)->GetRasterDataType());
+  EXPECT_STREQ("metre", rw->GetRasterBand(1)->GetUnitType());
+  EXPECT_STREQ("grid-value-is-custom",
+               rw->GetRasterBand(1)->GetMetadataItem("GRID_CELL_ENCODING"));
+  sqlite3* db = nullptr;
+  ASSERT_NO_FATAL_FAILURE(GetGpkgDb(rw.get(), &db));
+  int cov_rows = 0;
+  ASSERT_NO_FATAL_FAILURE(QuerySingleInt(
+      db, "SELECT COUNT(*) FROM gpkg_2d_gridded_coverage_ancillary;",
+      &cov_rows));
+  EXPECT_EQ(1, cov_rows);
+  std::vector<uint16_t> out_u16(16 * 16, 0xA5A5);
+  ASSERT_EQ(CE_None, rw->GetRasterBand(1)->RasterIO(GF_Read, 0, 0, 16, 16,
+                                                    out_u16.data(), 16, 16,
+                                                    GDT_UInt16, 0, 0));
+  EXPECT_EQ(u16_px, out_u16);
+}
+
+// TODO: b/335317901 - Cover remaining OOM/sqlite3 failure branches, /vsicurl/,
+// OpenOrCreateDB() PRAGMA trusted_schema=1 branch (unreachable in google3
+// because third_party/sqlite's rtree sets SQLITE_VTAB_INNOCUOUS and
+// HAVE_SPATIALITE is disabled), SpatiaLite SetSRID/ST_Transform edge cases
+// (OGRGeoPackageSetSRID() leaks imported OGRGeometry upstream), and remaining
+// OpenRaster/IBuildOverviews/AddRelationship error branches.
 
 }  // namespace
 }  // namespace autotest2

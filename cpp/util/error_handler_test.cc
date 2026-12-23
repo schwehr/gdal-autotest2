@@ -18,10 +18,31 @@
 
 #include <string>
 
+#include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
 #include "third_party/gdal/port/cpl_error.h"
 
 namespace {
+
+using ::testing::ElementsAre;
+using ::testing::IsEmpty;
+
+TEST(ScopedErrorCapturerTest, CapturesTypesAndMessages) {
+  ScopedErrorCapturer capturer;
+  EXPECT_FALSE(capturer.has_warning());
+  EXPECT_FALSE(capturer.has_failure());
+  EXPECT_THAT(capturer.types(), IsEmpty());
+  EXPECT_THAT(capturer.messages(), IsEmpty());
+
+  CPLError(CE_Warning, CPLE_AppDefined, "warn msg");
+  CPLError(CE_Failure, CPLE_IllegalArg, "fail msg");
+
+  EXPECT_TRUE(capturer.has_warning());
+  EXPECT_TRUE(capturer.has_failure());
+  EXPECT_THAT(capturer.types(), ElementsAre(CE_Warning, CE_Failure));
+  EXPECT_THAT(capturer.messages(), ElementsAre("warn msg", "fail msg"));
+}
+
 // Tests a log handler that uses the gUnit LOG calls.
 TEST(ErrorHandlerTest, CPLGoogleLogErrorHandlerTest) {
   // These should emit log messages without crashing.
